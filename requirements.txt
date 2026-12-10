@@ -20,7 +20,6 @@ cuda-bindings==13.5.1
 cuda-pathfinder==1.9.1
 cuda-toolkit==13.2.2
 cymem==2.0.16
-de_core_news_lg @ https://github.com/explosion/spacy-models/releases/download/de_core_news_lg-3.8.0/de_core_news_lg-3.8.0-py3-none-any.whl#sha256=36fda650e476b54d5e87803635e36dadd1e8e034c4b5962088586d684f4c9fed
 emoji==2.16.0
 fastapi==0.166.0
 filelock==4.4.2

@@ -13,7 +13,7 @@ if [ ! -x ".venv/bin/pip" ]; then
     echo "ERROR: .venv not found. Run ./pull.sh first." >&2
     exit 1
 fi
-.venv/bin/pip freeze --exclude-editable | LC_ALL=C sort > requirements.txt
+.venv/bin/pip freeze --exclude-editable | grep -Ev '^de[_-]core[_-]news[_-]' | LC_ALL=C sort > requirements.txt
 
 echo "=== [DeHilfe push.sh] 2/6 Syncing GitHub Copilot Cloud Session lookup index ==="
 .venv/bin/python scripts/sync_copilot_session.py

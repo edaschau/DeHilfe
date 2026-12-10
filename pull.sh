@@ -58,7 +58,7 @@ fi
 .venv/bin/python scripts/sync_external.py "${SKIP_FLAG[@]}"
 
 echo "=== [DeHilfe pull.sh] 6/6 Updating requirements.txt & Copilot cloud session index ==="
-.venv/bin/pip freeze --exclude-editable | LC_ALL=C sort > requirements.txt
+.venv/bin/pip freeze --exclude-editable | grep -Ev '^de[_-]core[_-]news[_-]' | LC_ALL=C sort > requirements.txt
 .venv/bin/python scripts/sync_copilot_session.py || true
 
 echo "=== [DeHilfe pull.sh] Complete! Environment is up to date. ==="
