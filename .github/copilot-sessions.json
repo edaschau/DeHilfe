@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "repository": "edaschau/DeHilfe",
+  "cloud_memory_protocol": {
+    "tool": "session_store_sql",
+    "source": "cloud",
+    "description": "True cloud recall keys for VS Code GitHub Copilot. Query sessions, checkpoints, turns, and session_refs in the cloud DuckDB store using repository or sdk_session_id.",
+    "bootstrap_sql": "SELECT id, task_id, branch, summary, created_at, updated_at FROM sessions WHERE repository = 'edaschau/DeHilfe' OR id IN ('57ec92dc-8c03-4401-bef2-be7643e326c6') ORDER BY updated_at DESC LIMIT 20"
+  },
+  "sessions": [
+    {
+      "sdk_session_id": "57ec92dc-8c03-4401-bef2-be7643e326c6",
+      "repository": "edaschau/DeHilfe",
+      "recorded_branch": null,
+      "created_at": "2026-12-10T15:51:43.217Z",
+      "updated_at": "2026-12-10T16:15:00.090Z",
+      "checkpoint_count": 0,
+      "cloud_query_table": "sessions",
+      "client_name": "vscode-agent-host",
+      "git_branch": "main",
+      "ahp_session_uri": "ahp-session:/2931766a-23ef-4913-98e0-e4750bcbd326",
+      "open_link": "agent-host-session://ahp-session/2931766a-23ef-4913-98e0-e4750bcbd326"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+[project]
+name = "dehilfe"
+version = "0.1.0"
+description = "German Grammar, Case/Constituent Analyzer & Neuro-Symbolic Live Writing Helper"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

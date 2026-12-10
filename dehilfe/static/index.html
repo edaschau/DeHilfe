@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeHilfe — German Grammar &amp; Neuro-Symbolic Writing Helper</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">DE</span>
+      <div>
+        <h1>DeHilfe</h1>
+        <p class="subtitle">Live Neuro-Symbolic Prompting · Case/Constituent Parser · LanguageTool</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <label class="control-item">
+        <span>Syntax/Case Parser</span>
+        <select id="syntaxEngineSelect">
+          <option value="spacy_valency" selected>spaCy TIGER + Valency (Fast)</option>
+          <option value="stanza_valency">Stanza Neural UD + MWT (GPU)</option>
+        </select>
+      </label>
+
+      <label class="control-item">
+        <span>Prompting LM</span>
+        <select id="promptModelSelect">
+          <option value="qwen2.5-0.5b" selected>Qwen2.5-0.5B (Causal GPU)</option>
+          <option value="german-bert">German BERT (Bidirectional Masked)</option>
+        </select>
+      </label>
+
+      <button id="compareBtn" class="btn btn-accent" type="button">Compare CL Engines</button>
+      <button id="articlesRefBtn" class="btn btn-ghost" type="button">Artikel Matrix</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left / Main Writing & Live Highlighting Column -->
+    <section class="editor-column">
+      <div class="shortcut-bar">
+        <div class="mode-indicator" id="modeIndicator">
+          <span class="dot dot-de"></span>
+          <strong id="modeLabel">DE Live Mode</strong>
+        </div>
+        <div class="shortcut-hints">
+          <span><kbd>Tab</kbd> Toggle EN→DE Lookup</span>
+          <span><kbd>↑</kbd><kbd>↓</kbd> Select</span>
+          <span><kbd>Enter</kbd> Accept Word</span>
+          <span><kbd>Shift+Enter</kbd> Newline</span>
+          <span><kbd>Esc</kbd> Dismiss</span>
+        </div>
+        <div class="latency-pills">
+          <span id="promptLatencyPill" class="metric-pill">Prompt: — ms</span>
+          <span id="syntaxLatencyPill" class="metric-pill">Syntax: — ms</span>
+          <span id="ltLatencyPill" class="metric-pill">LT: — ms</span>
+        </div>
+      </div>
+
+      <div class="slot-banner" id="slotBanner">
+        <span class="slot-tag">Active Grammar Slot</span>
+        <span id="slotReasonText">Start typing in German, or press Tab to search by English meaning…</span>
+      </div>
+
+      <div class="editor-wrapper" id="editorWrapper">
+        <textarea
+          id="editor"
+          spellcheck="false"
+          placeholder="Schreiben Sie hier auf Deutsch (z. B. »Ich helfe dem kleinen …«) — drücken Sie [Tab], um ein englisches Wort einzugeben und kontextpassend einzufügen!"
+        >Ich gebe dem kleinen Hund einen Knochen wegen des starken Regens.</textarea>
+        <div id="caretMirror" class="caret-mirror" aria-hidden="true"></div>
+
+        <!-- VS Code-style Floating Completion / English->German Widget -->
+        <div id="suggestPopup" class="suggest-popup hidden" role="listbox">
+          <div id="enInputRow" class="en-input-row hidden">
+            <span class="en-chip">EN → DE</span>
+            <input
+              id="enQueryInput"
+              type="text"
+              autocomplete="off"
+              placeholder="Type English meaning (e.g. help, student, read, book)…"
+            />
+          </div>
+          <div id="suggestHeader" class="suggest-header"></div>
+          <ul id="suggestList" class="suggest-list"></ul>
+        </div>
+      </div>
+
+      <!-- Constituent & Case Highlighted Interactive View -->
+      <div class="panel annotated-panel">
+        <div class="panel-header">
+          <h2>Syntactic Constituents &amp; Case Highlighting <small>(click any word for full Deklination/Konjugation)</small></h2>
+          <div class="legend">
+            <span class="leg c-subject">Subjekt (Nom)</span>
+            <span class="leg c-direct_object">Akk-Objekt</span>
+            <span class="leg c-indirect_object">Dat-Objekt</span>
+            <span class="leg c-genitive_phrase">Genitiv</span>
+            <span class="leg c-verb_complex">Prädikat / Verb</span>
+            <span class="leg c-prepositional_phrase">Präpositionalphrase</span>
+            <span class="leg c-adverbial">Adverbial</span>
+          </div>
+        </div>
+        <div id="annotatedTokens" class="annotated-tokens"></div>
+      </div>
+
+      <!-- LanguageTool Diagnostics & Quick Fixes -->
+      <div class="panel lt-panel">
+        <div class="panel-header">
+          <h2>LanguageTool Grammar &amp; Spelling Diagnostics</h2>
+          <span id="ltCountBadge" class="badge">0 issues</span>
+        </div>
+        <div id="ltIssuesList" class="lt-issues-list"></div>
+      </div>
+    </section>
+
+    <!-- Right Column: Lexicon Search, Paradigm Tables & CL Engine Comparison -->
+    <aside class="inspector-column">
+      <div class="panel paradigm-panel">
+        <div class="panel-header">
+          <h2>Lexicon &amp; Paradigm Inspector</h2>
+        </div>
+        <form id="lexiconSearchForm" class="search-row">
+          <input id="paradigmInput" type="text" placeholder="Inspect German word (e.g. Hund, geben, Student, schön, mit)…" />
+          <button class="btn" type="submit">Inspect</button>
+        </form>
+        <div id="paradigmContent" class="paradigm-content">
+          <p class="muted">Click any highlighted word in your sentence or search above to view full Noun Cases/Plurals, Verb Tenses &amp; Valency, or Artikel/Adjective Declensions.</p>
+        </div>
+      </div>
+
+      <div id="comparePanel" class="panel compare-panel hidden">
+        <div class="panel-header">
+          <h2>CL Engine &amp; Model Comparison</h2>
+          <button id="closeCompareBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+        </div>
+        <div id="compareContent" class="compare-content"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

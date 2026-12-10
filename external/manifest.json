@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "description": "Declarative external dependencies, nested vendor repositories, system packages, and NLP runtime assets automatically installed by ./pull.sh.",
+  "apt_packages": [
+    {
+      "package": "git-lfs",
+      "check_cmd": "git lfs version",
+      "reason": "Git LFS support for data/lexicon.db and vendor/DEMorphy/demorphy/data/words.dg"
+    },
+    {
+      "package": "openjdk-21-jre-headless",
+      "check_cmd": "java -version",
+      "reason": "Local self-hosted LanguageTool Java HTTP server"
+    },
+    {
+      "package": "python3-venv",
+      "check_cmd": "python3 -m venv --help",
+      "reason": "Standard Python virtual environment (.venv)"
+    }
+  ],
+  "git_submodules": [
+    {
+      "name": "DEMorphy",
+      "path": "vendor/DEMorphy",
+      "url": "https://github.com/DuyguA/DEMorphy.git",
+      "license": "MIT",
+      "uses_git_lfs": true
+    }
+  ],
+  "vendor_python_packages": [
+    {
+      "name": "demorphy",
+      "path": "vendor/DEMorphy",
+      "pip_args": ["--no-deps", "-e"],
+      "note": "Uses dawg-python compatibility shim instead of legacy C++ dawg extension; avoids PyPI demorphy-999.9.9 placeholder."
+    }
+  ],
+  "runtime_models": {
+    "spacy_model": "de_core_news_lg",
+    "stanza_lang": "de",
+    "stanza_processors": "tokenize,mwt,pos,lemma,depparse",
+    "huggingface_models": [
+      {
+        "id": "Qwen/Qwen2.5-0.5B",
+        "license": "Apache-2.0",
+        "role": "causal_lm_ranker"
+      },
+      {
+        "id": "dbmdz/bert-base-german-cased",
+        "license": "MIT",
+        "role": "masked_lm_ranker"
+      }
+    ],
+    "languagetool_lang": "de-DE"
+  },
+  "lfs_project_assets": [
+    "data/lexicon.db"
+  ]
+}

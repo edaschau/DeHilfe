@@ -1,0 +1,37 @@
+# DeHilfe — German Grammar, Case/Constituent & Neuro-Symbolic Writing Helper
+
+**DeHilfe** (`https://github.com/edaschau/DeHilfe`) is a Python-first Computational Linguistics writing assistant for German on Ubuntu Linux.
+
+## Key Capabilities
+
+1. **Automated Open-Source Grammar Checking (`LanguageTool`)**
+   - Runs a self-hosted local **LanguageTool** Java HTTP server (`de-DE`) with zero rate limits and one-click replacement fixes.
+2. **Commercial-Friendly German–English Lexicon & Full Paradigm Database (`data/lexicon.db`, Git LFS)**
+   - **88,000+ German lemmas** compiled from Wiktionary/Kaikki (`CC-BY-SA 4.0` isolated data file, commercial-OK with attribution; see [`data/ATTRIBUTION.md`](./data/ATTRIBUTION.md)) + [`vendor/DEMorphy`](./vendor/DEMorphy) (`MIT`, 163 MB morphological DAWG) + deterministic German declension/valency tables.
+   - Stores **English senses (FTS5)**, **Noun 8-cell case/plural paradigms** (including weak *n-Deklination*), **Verb conjugations across tenses/moods + auxiliary (`haben`/`sein`) + Valenz (`+Dat`/`+Acc`/`+Gen`)**, **Adjective strong/weak/mixed declensions**, **Artikel (`der/die/das`, `ein/kein`, `mein...`)**, **Pronouns**, and **Preposition case governance**.
+3. **Dual Case (`Nominativ`, `Akkusativ`, `Dativ`, `Genitiv`) & Syntactic Constituent Engines**
+   - **`spacy_valency`**: `spaCy` (`de_core_news_lg` TIGER parser + Morphologizer) + Preposition/Contraction/Verb Valency disambiguator (~8 ms).
+   - **`stanza_valency`**: Stanford `Stanza` Neural UD v2 pipeline (with Multi-Word Token contraction splitting like `im → in + dem`) + Valency disambiguator.
+   - Live constituent & case highlighting (`Subjekt`, `Akkusativobjekt`, `Dativobjekt`, `Genitiv`, `Prädikat / Satzklammer`, `Präpositionalphrase`, `Adverbial`) + side-by-side comparison mode.
+4. **Neuro-Symbolic Live Word Prompting & `Tab` English→German Context Ranking**
+   - Symbolic German Clause & Slot Analyzer tracks **V2 finite verb agreement**, **Satzklammer (`Partizip II` / `Infinitiv`)**, **Preposition/Verb case governance**, and **Article–Adjective–Noun gender/case unification**.
+   - Dual GPU-accelerated lightweight Language Models (`Qwen/Qwen2.5-0.5B` Causal LM vs `dbmdz/bert-base-german-cased` Bidirectional Masked LM) rank suggestions in real time (< 20 ms on RTX 3060).
+   - Press **`Tab`** while writing to type an English meaning inline — DeHilfe retrieves matching German words + English explanations, **auto-inflects** them to fit the current sentence's case/tense/slot, and ranks them by context (`Enter` inserts).
+
+## Quick Start (Ubuntu)
+
+```bash
+# Synchronize repo, Git LFS, vendor submodules, .venv, requirements.txt, and NLP models
+./pull.sh
+
+# Launch the FastAPI + Web UI server at http://127.0.0.1:8000
+./run.sh
+
+# Run automated tests & CL engine/model comparison benchmarks
+.venv/bin/pytest -v -s
+
+# Update requirements.txt, Copilot cloud session index, verify Git LFS, commit & push
+./push.sh "feat: your commit message"
+```
+
+See [`CONVENTIONS.md`](./CONVENTIONS.md) and [`.github/copilot-instructions.md`](./.github/copilot-instructions.md) for external package conventions, Git LFS rules, and GitHub Copilot Cloud Session Recall.

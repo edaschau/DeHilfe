@@ -1,0 +1,3 @@
+[submodule "vendor/DEMorphy"]
+	path = vendor/DEMorphy
+	url = https://github.com/DuyguA/DEMorphy.git

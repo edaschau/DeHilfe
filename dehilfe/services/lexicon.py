@@ -1,0 +1,475 @@
+"""High-speed SQLite + DEMorphy German-English Lexicon & Morphological Paradigm Service."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import sys
+from pathlib import Path
+from typing import Any
+
+import dawg_python
+
+# Provide pure-Python dawg compatibility shim before importing vendor DEMorphy on Python 3.14+
+sys.modules.setdefault("dawg", dawg_python)
+
+from demorphy import Analyzer as DEMorphyAnalyzer  # noqa: E402
+
+from dehilfe.services.paradigms import (  # noqa: E402
+    ARTICLE_TABLES,
+    CASE_LABELS_DE,
+    PREPOSITION_VALENCY,
+    PRONOUN_PARADIGMS,
+    build_analytic_verb_tenses,
+    decline_adjective_stem,
+    inflect_adjective,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_DB_PATH = REPO_ROOT / "data" / "lexicon.db"
+
+FTS_TOKEN_RE = re.compile(r"[a-zA-Z0-9äöüÄÖÜß]+")
+
+
+class LexiconService:
+    """Thread-safe read-only query interface over data/lexicon.db + vendor/DEMorphy."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = db_path or DEFAULT_DB_PATH
+        if not self.db_path.is_file():
+            raise FileNotFoundError(
+                f"Lexicon database not found at {self.db_path}. Run `./pull.sh` or `.venv/bin/python scripts/build_lexicon.py`."
+            )
+        self._demorphy: DEMorphyAnalyzer | None = None
+
+    @property
+    def demorphy(self) -> DEMorphyAnalyzer:
+        if self._demorphy is None:
+            self._demorphy = DEMorphyAnalyzer(char_subs_allowed=True)
+        return self._demorphy
+
+    def _connect(self) -> sqlite3.Connection:
+        uri = f"file:{self.db_path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def analyze_morphology(self, token: str) -> list[dict[str, str]]:
+        """Analyze any German surface token using DEMorphy (MIT) 163MB DAWG dictionary."""
+        if not token or not any(ch.isalpha() for ch in token):
+            return []
+        out: list[dict[str, str]] = []
+        seen: set[tuple[str, ...]] = set()
+        for cand in (token, token.capitalize(), token.lower()):
+            try:
+                analyses = self.demorphy.analyze(cand)
+            except Exception:
+                analyses = []
+            for item in analyses:
+                sig = (
+                    str(getattr(item, "lemma", "") or ""),
+                    str(getattr(item, "category", "") or ""),
+                    str(getattr(item, "case", "") or ""),
+                    str(getattr(item, "numerus", "") or ""),
+                    str(getattr(item, "gender", "") or ""),
+                    str(getattr(item, "tense", "") or ""),
+                    str(getattr(item, "person", "") or ""),
+                )
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                out.append(
+                    {
+                        "lemma": sig[0],
+                        "category": sig[1],
+                        "case": sig[2],
+                        "number": sig[3],
+                        "gender": sig[4],
+                        "tense": sig[5],
+                        "person": sig[6],
+                    }
+                )
+            if out:
+                break
+        return out[:12]
+
+    def search_english(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
+        """Search German words matching an English word/phrase, returning lemmas, English explanations,
+        and full morphological metadata ready for context/grammar ranking.
+        """
+        q = query.strip().lower()
+        for prefix in ("to ", "a ", "an ", "the "):
+            if q.startswith(prefix) and len(q) > len(prefix) + 1:
+                q = q[len(prefix):].strip()
+        tokens = FTS_TOKEN_RE.findall(q)
+        if not tokens:
+            return []
+
+        fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
+        results: dict[int, dict[str, Any]] = {}
+
+        with self._connect() as conn:
+            # 1. Exact / prefix match on extracted English headwords (highest precision)
+            exact_rows = conn.execute(
+                """
+                SELECT l.id, l.lemma, l.pos, l.gender, l.article, l.valency, l.auxiliary,
+                       l.separable, l.sense_count, l.primary_gloss,
+                       s.headword_en, s.gloss_en, s.grammar_note
+                FROM senses s
+                JOIN lexemes l ON l.id = s.lexeme_id
+                WHERE lower(s.headword_en) = ?
+                   OR lower(s.headword_en) LIKE ?
+                   OR lower(s.headword_en) LIKE ?
+                ORDER BY
+                    CASE
+                        WHEN lower(s.headword_en) = ? THEN 0
+                        WHEN lower(s.headword_en) LIKE ? THEN 1
+                        ELSE 2
+                    END,
+                    l.sense_count DESC,
+                    length(l.lemma) ASC
+                LIMIT ?
+                """,
+                (q, f"{q}, %", f"%, {q}%", q, f"{q}, %", limit * 3),
+            ).fetchall()
+
+            for r in exact_rows:
+                lid = int(r["id"])
+                if lid not in results:
+                    results[lid] = {
+                        "lexeme_id": lid,
+                        "lemma": r["lemma"],
+                        "pos": r["pos"],
+                        "gender": r["gender"],
+                        "article": r["article"],
+                        "valency": r["valency"],
+                        "auxiliary": r["auxiliary"],
+                        "separable": bool(r["separable"]),
+                        "sense_count": int(r["sense_count"]),
+                        "headword_en": r["headword_en"],
+                        "gloss_en": r["gloss_en"],
+                        "primary_gloss": r["primary_gloss"],
+                        "grammar_note": r["grammar_note"],
+                        "lexical_match_tier": 0 if r["headword_en"].lower() == q else 1,
+                    }
+
+            # 2. FTS5 search across headword_en + gloss_en for inflected English queries & multi-word meanings
+            if len(results) < limit * 2:
+                fts_rows = conn.execute(
+                    """
+                    SELECT l.id, l.lemma, l.pos, l.gender, l.article, l.valency, l.auxiliary,
+                           l.separable, l.sense_count, l.primary_gloss,
+                           f.headword_en, f.gloss_en, bm25(senses_fts, 5.0, 1.5, 0.5) AS rank_score
+                    FROM senses_fts f
+                    JOIN lexemes l ON l.id = f.lexeme_id
+                    WHERE senses_fts MATCH ?
+                    ORDER BY rank_score ASC, l.sense_count DESC
+                    LIMIT ?
+                    """,
+                    (fts_expr, limit * 3),
+                ).fetchall()
+                for r in fts_rows:
+                    lid = int(r["id"])
+                    if lid not in results:
+                        results[lid] = {
+                            "lexeme_id": lid,
+                            "lemma": r["lemma"],
+                            "pos": r["pos"],
+                            "gender": r["gender"],
+                            "article": r["article"],
+                            "valency": r["valency"],
+                            "auxiliary": r["auxiliary"],
+                            "separable": bool(r["separable"]),
+                            "sense_count": int(r["sense_count"]),
+                            "headword_en": r["headword_en"],
+                            "gloss_en": r["gloss_en"],
+                            "primary_gloss": r["primary_gloss"],
+                            "grammar_note": None,
+                            "lexical_match_tier": 2,
+                        }
+
+            # Enrich all matched lexemes with all English senses + target inflection helpers
+            items = list(results.values())[: limit * 2]
+            for item in items:
+                lid = item["lexeme_id"]
+                s_rows = conn.execute(
+                    "SELECT gloss_en FROM senses WHERE lexeme_id = ? ORDER BY sense_idx ASC LIMIT 4",
+                    (lid,),
+                ).fetchall()
+                item["all_glosses"] = [sr["gloss_en"] for sr in s_rows]
+                if item["pos"] == "noun":
+                    np = conn.execute("SELECT * FROM noun_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+                    if np:
+                        item["noun_forms"] = dict(np)
+                elif item["pos"] == "verb":
+                    vp = conn.execute("SELECT * FROM verb_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+                    if vp:
+                        item["verb_forms"] = dict(vp)
+
+        items.sort(
+            key=lambda x: (
+                x["lexical_match_tier"],
+                -x["sense_count"],
+                len(x["lemma"]),
+            )
+        )
+        return items[:limit]
+
+    def inflect_lexeme_for_slot(
+        self,
+        item: dict[str, Any],
+        expected_case: str | None = None,
+        expected_number: str | None = None,
+        expected_gender: str | None = None,
+        expected_verb_slot: str | None = None,
+        det_type: str = "definite",
+        include_article: bool = False,
+    ) -> tuple[str, str]:
+        """Return (inflected_surface_form, grammatical_form_label) matching the active sentence slot."""
+        pos = item.get("pos")
+        lemma = item["lemma"]
+
+        if pos == "noun":
+            nf = item.get("noun_forms") or {}
+            gender = nf.get("gender") or item.get("gender") or "Masc"
+            case = expected_case if expected_case in ("Nom", "Acc", "Dat", "Gen") else "Nom"
+            num = "pl" if expected_number == "Plur" else "sg"
+            col = f"{case.lower()}_{num}"
+            word_form = nf.get(col)
+            if not word_form or word_form == "—":
+                word_form = lemma
+            art_key = "Plur" if num == "pl" else gender
+            art = ARTICLE_TABLES["definite"][case][art_key]
+            label = f"{art} {word_form} ({CASE_LABELS_DE[case]} {'Pl' if num == 'pl' else 'Sg'} · {ARTICLE_TABLES['definite']['Nom'].get(gender, 'der')} {lemma})"
+            if include_article:
+                return f"{art} {word_form}", label
+            return word_form, label
+
+        if pos == "verb":
+            vf = item.get("verb_forms") or {}
+            slot = expected_verb_slot or "inf"
+            slot_labels = {
+                "inf": "Infinitiv",
+                "pp2": "Partizip II",
+                "pres_1sg": "Präsens 1.Sg (ich)",
+                "pres_2sg": "Präsens 2.Sg (du)",
+                "pres_3sg": "Präsens 3.Sg (er/sie/es)",
+                "pres_1pl": "Präsens 1.Pl (wir)",
+                "pres_2pl": "Präsens 2.Pl (ihr)",
+                "pres_3pl": "Präsens 3.Pl (sie/Sie)",
+                "past_1sg": "Präteritum 1.Sg",
+                "past_3sg": "Präteritum 3.Sg",
+            }
+            col_map = {
+                "inf": "infinitive",
+                "pp2": "partizip_ii",
+                "pres_1sg": "pres_1sg",
+                "pres_2sg": "pres_2sg",
+                "pres_3sg": "pres_3sg",
+                "pres_1pl": "pres_1pl",
+                "pres_2pl": "pres_2pl",
+                "pres_3pl": "pres_3pl",
+                "past_1sg": "past_1sg",
+                "past_3sg": "past_3sg",
+            }
+            col = col_map.get(slot, "infinitive")
+            word_form = vf.get(col) or lemma
+            valency = item.get("valency")
+            v_tag = f" · +{valency}" if valency and valency not in ("Acc", "Intrans") else ""
+            return word_form, f"{slot_labels.get(slot, 'Verb')}{v_tag}"
+
+        if pos == "adj" and expected_case in ("Nom", "Acc", "Dat", "Gen") and expected_gender:
+            g_target = "Plur" if expected_number == "Plur" else expected_gender
+            inflected = inflect_adjective(lemma, expected_case, g_target, det_type=det_type)
+            return inflected, f"Adjektiv ({CASE_LABELS_DE[expected_case]} · {g_target})"
+
+        return lemma, pos
+
+    def query_german_candidates(
+        self,
+        prefix: str = "",
+        pos_filter: str | None = None,
+        gram_case: str | None = None,
+        gender: str | None = None,
+        number: str | None = None,
+        verb_slot: str | None = None,
+        limit: int = 24,
+    ) -> list[dict[str, Any]]:
+        """Query candidate German surface forms satisfying grammatical constraints and optional prefix."""
+        pfx = prefix.strip().lower()
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if pfx:
+            clauses.append("sf.form_lower >= ? AND sf.form_lower < ?")
+            params.extend([pfx, pfx[:-1] + chr(ord(pfx[-1]) + 1)])
+        if pos_filter:
+            clauses.append("sf.pos = ?")
+            params.append(pos_filter)
+        if gram_case:
+            clauses.append("sf.gram_case = ?")
+            params.append(gram_case)
+        if gender and gender in ("Masc", "Fem", "Neut"):
+            clauses.append("sf.gender = ?")
+            params.append(gender)
+        if number:
+            clauses.append("sf.number = ?")
+            params.append(number)
+        if verb_slot:
+            clauses.append("sf.verb_slot = ?")
+            params.append(verb_slot)
+
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT sf.form, sf.pos, sf.gram_case, sf.gender, sf.number, sf.verb_slot,
+                   l.id AS lexeme_id, l.lemma, l.article, l.valency, l.primary_gloss, l.sense_count
+            FROM surface_forms sf
+            JOIN lexemes l ON l.id = sf.lexeme_id
+            {where_sql}
+            ORDER BY sf.priority DESC, length(sf.form) ASC
+            LIMIT ?
+        """
+        params.append(limit * 2)
+
+        out: list[dict[str, Any]] = []
+        seen_forms: set[str] = set()
+        with self._connect() as conn:
+            for r in conn.execute(sql, params).fetchall():
+                f_str = r["form"]
+                if f_str in seen_forms:
+                    continue
+                seen_forms.add(f_str)
+                out.append(dict(r))
+                if len(out) >= limit:
+                    break
+        return out
+
+    def get_full_paradigm(self, word_or_lemma: str) -> dict[str, Any]:
+        """Retrieve complete Deklination / Konjugation / Artikel / Preposition tables for inspection."""
+        q = word_or_lemma.strip()
+        if not q:
+            return {"found": False, "reference_tables": {"articles": ARTICLE_TABLES, "pronouns": PRONOUN_PARADIGMS}}
+
+        q_low = q.lower()
+
+        # Check if token is an article or pronoun or preposition directly
+        for p_type, table in ARTICLE_TABLES.items():
+            for c_key, g_map in table.items():
+                if q_low in {v.lower() for v in g_map.values()}:
+                    return {
+                        "found": True,
+                        "query": q,
+                        "type": "article_table",
+                        "paradigm_type": p_type,
+                        "articles": ARTICLE_TABLES,
+                        "pronouns": PRONOUN_PARADIGMS,
+                    }
+
+        if q_low in PREPOSITION_VALENCY:
+            cases, note = PREPOSITION_VALENCY[q_low]
+            return {
+                "found": True,
+                "query": q,
+                "type": "preposition",
+                "preposition": q_low,
+                "governed_cases": cases,
+                "usage_note_en": note,
+                "all_prepositions": [
+                    {"preposition": k, "cases": v[0], "note": v[1]} for k, v in PREPOSITION_VALENCY.items()
+                ],
+            }
+
+        with self._connect() as conn:
+            lex = conn.execute(
+                """
+                SELECT * FROM lexemes
+                WHERE lemma = ? OR lemma_lower = ?
+                ORDER BY CASE WHEN lemma = ? THEN 0 ELSE 1 END, sense_count DESC
+                LIMIT 1
+                """,
+                (q, q_low, q),
+            ).fetchone()
+
+            if not lex:
+                sf = conn.execute(
+                    """
+                    SELECT l.* FROM surface_forms s
+                    JOIN lexemes l ON l.id = s.lexeme_id
+                    WHERE s.form_lower = ?
+                    ORDER BY s.priority DESC
+                    LIMIT 1
+                    """,
+                    (q_low,),
+                ).fetchone()
+                lex = sf
+
+            if not lex:
+                # Fallback via DEMorphy lemmatizer
+                morphs = self.analyze_morphology(q)
+                for m in morphs:
+                    cand = conn.execute(
+                        "SELECT * FROM lexemes WHERE lemma_lower = ? ORDER BY sense_count DESC LIMIT 1",
+                        (m["lemma"].lower(),),
+                    ).fetchone()
+                    if cand:
+                        lex = cand
+                        break
+
+            if not lex:
+                return {
+                    "found": False,
+                    "query": q,
+                    "demorphy": self.analyze_morphology(q),
+                    "articles": ARTICLE_TABLES["definite"],
+                }
+
+            lid = int(lex["id"])
+            senses = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT headword_en, gloss_en, grammar_note FROM senses WHERE lexeme_id = ? ORDER BY sense_idx ASC",
+                    (lid,),
+                ).fetchall()
+            ]
+            payload: dict[str, Any] = {
+                "found": True,
+                "query": q,
+                "type": lex["pos"],
+                "lexeme": dict(lex),
+                "senses": senses,
+                "demorphy": self.analyze_morphology(q),
+            }
+
+            if lex["pos"] == "noun":
+                np = conn.execute("SELECT * FROM noun_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+                if np:
+                    np_dict = dict(np)
+                    g = np_dict["gender"]
+                    def_sg = {c: f"{ARTICLE_TABLES['definite'][c][g]} {np_dict[c.lower() + '_sg']}" for c in ("Nom", "Acc", "Dat", "Gen")}
+                    def_pl = {
+                        c: (
+                            f"{ARTICLE_TABLES['definite'][c]['Plur']} {np_dict[c.lower() + '_pl']}"
+                            if np_dict[c.lower() + "_pl"] != "—"
+                            else "—"
+                        )
+                        for c in ("Nom", "Acc", "Dat", "Gen")
+                    }
+                    payload["noun_paradigm"] = np_dict
+                    payload["noun_with_definite_article"] = {"singular": def_sg, "plural": def_pl}
+            elif lex["pos"] == "verb":
+                vp = conn.execute("SELECT * FROM verb_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+                if vp:
+                    vp_dict = dict(vp)
+                    payload["verb_paradigm"] = vp_dict
+                    payload["analytic_tenses"] = build_analytic_verb_tenses(vp_dict)
+            elif lex["pos"] == "adj":
+                ap = conn.execute("SELECT * FROM adjective_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+                if ap:
+                    payload["adjective_paradigm"] = dict(ap)
+                payload["adjective_declensions"] = {
+                    "weak_after_der": decline_adjective_stem(lex["lemma"], "weak"),
+                    "mixed_after_ein": decline_adjective_stem(lex["lemma"], "mixed"),
+                    "strong_no_article": decline_adjective_stem(lex["lemma"], "strong"),
+                }
+
+            return payload

@@ -1,0 +1,30 @@
+# Python virtual environments (never commit libraries; requirements.txt is tracked)
+.venv/
+venv/
+ENV/
+env/
+
+# Python bytecode & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime & model download caches (regenerated automatically by pull.sh / sync_external.py)
+.cache/
+data/raw/
+*.tmp
+*.log
+
+# Workspace MCP / IDE scratch folders
+.pubmed-search/
+.vscode/*.log
+
+# Local secrets
+.env
+.env.*
