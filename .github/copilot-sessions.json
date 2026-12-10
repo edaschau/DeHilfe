@@ -21,9 +21,10 @@
       "ahp_session_uri": "ahp-session:/2931766a-23ef-4913-98e0-e4750bcbd326",
       "open_link": "agent-host-session://ahp-session/2931766a-23ef-4913-98e0-e4750bcbd326",
       "linked_commits": [
-        "1236e0564798665299b3237ae49e898e1cf9aaec"
+        "1236e0564798665299b3237ae49e898e1cf9aaec",
+        "647bc01a464c373f021bfd5a043556d4c81d384a"
       ],
-      "last_head_commit": "1236e0564798665299b3237ae49e898e1cf9aaec"
+      "last_head_commit": "647bc01a464c373f021bfd5a043556d4c81d384a"
     }
   ]
 }
