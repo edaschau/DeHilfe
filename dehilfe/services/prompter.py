@@ -27,7 +27,11 @@ os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
 import torch  # noqa: E402
 from transformers import AutoModelForCausalLM, AutoModelForMaskedLM, AutoTokenizer  # noqa: E402
 
-from dehilfe.services.lexicon import LexiconService  # noqa: E402
+from dehilfe.services.lexicon import (  # noqa: E402
+    B1_CORE_LEMMAS,
+    LexiconService,
+    matches_german_prefix,
+)
 from dehilfe.services.paradigms import (  # noqa: E402
     ARTICLE_TABLES,
     CASE_LABELS_DE,
@@ -84,9 +88,71 @@ SUBORDINATING_CONJ = {
     "nachdem", "damit", "sodass", "ob", "falls", "sobald", "solange",
 }
 
-PERF_AUX_FORMS = {
-    "habe", "hast", "hat", "haben", "habt", "hatte", "hattest", "hatten", "hattet",
-    "bin", "bist", "ist", "sind", "seid", "war", "warst", "waren", "wart",
+COORDINATING_CONJ = {"und", "aber", "oder", "denn", "sondern"}
+
+ASCII_PREP_ALIASES = {
+    "fuer": "für",
+    "ueber": "über",
+    "waehrend": "während",
+    "ausser": "außer",
+    "gegenueber": "gegenüber",
+    "ausserhalb": "außerhalb",
+    "gemass": "gemäß",
+    "gemaess": "gemäß",
+}
+
+SEIN_AUX_FORMS = {"bin", "bist", "ist", "sind", "seid", "war", "warst", "waren", "wart"}
+HABEN_AUX_FORMS = {"habe", "hast", "hat", "haben", "habt", "hatte", "hattest", "hatten", "hattet"}
+PERF_AUX_FORMS = HABEN_AUX_FORMS | SEIN_AUX_FORMS
+
+V2_TOPICAL_ADVERBS = {
+    "heute", "gestern", "morgen", "oft", "immer", "manchmal", "nie", "niemals",
+    "leider", "deshalb", "deswegen", "trotzdem", "danach", "dann", "jetzt", "bald",
+    "hier", "dort", "da", "vielleicht", "natürlich", "eigentlich", "hoffentlich",
+    "normalerweise", "plötzlich", "endlich", "zuerst", "später", "früher", "meistens",
+}
+
+# Words that DEMorphy may map to archaic/homograph verbs (e.g. 'weil'->weilen, 'krank'->kranken)
+NON_VERB_WORDS = (
+    SUBORDINATING_CONJ
+    | COORDINATING_CONJ
+    | V2_TOPICAL_ADVERBS
+    | {
+        "ich", "du", "er", "sie", "es", "wir", "ihr", "man", "wer", "was",
+        "mich", "dich", "ihn", "uns", "euch", "mir", "dir", "ihm", "ihnen",
+        "viel", "viele", "alle", "beide", "einige", "wenige", "mehrere", "manche", "etwas", "nichts",
+        "sehr", "nicht", "auch", "nur", "schon", "noch", "gern", "gerne", "wieder", "zusammen", "allein",
+        "krank", "gesund", "müde", "glücklich", "traurig", "fertig", "bereit", "hungrig", "durstig",
+        "nett", "freundlich", "groß", "klein", "alt", "neu", "jung", "schön", "wichtig", "richtig",
+        "falsch", "voll", "leer", "frei", "laut", "leise", "schnell", "langsam", "teuer", "billig",
+        "sicher", "klar", "stark", "schwach", "froh", "stolz", "böse", "lieb", "klug", "dumm",
+        "kalt", "warm", "heiß", "dunkel", "hell", "hoch", "lang", "kurz", "gut", "schlecht", "einfach", "schwer",
+    }
+)
+
+COMMA_CONJUNCTIONS = [
+    ("weil", "because", "Nebensatz · Verb am Ende"),
+    ("dass", "that", "Nebensatz · Verb am Ende"),
+    ("aber", "but", "Hauptsatz · Verb Pos. 2"),
+    ("obwohl", "although", "Nebensatz · Verb am Ende"),
+    ("wenn", "if / when", "Nebensatz · Verb am Ende"),
+    ("damit", "so that", "Nebensatz · Verb am Ende"),
+    ("denn", "because / for", "Hauptsatz · Verb Pos. 2"),
+    ("sodass", "so that / with the result that", "Nebensatz · Verb am Ende"),
+    ("und", "and", "Hauptsatz · Verb Pos. 2"),
+    ("oder", "or", "Hauptsatz · Verb Pos. 2"),
+    ("ob", "whether / if", "Nebensatz · Verb am Ende"),
+    ("bevor", "before", "Nebensatz · Verb am Ende"),
+    ("nachdem", "after", "Nebensatz · Verb am Ende"),
+]
+
+FINITE_VERB_TO_SUBJECTS = {
+    "habe": ["ich"], "bin": ["ich"], "war": ["ich", "er", "sie", "es"], "werde": ["ich"],
+    "kann": ["ich", "er", "sie", "es"], "muss": ["ich", "er", "sie", "es"], "will": ["ich", "er", "sie", "es"], "möchte": ["ich", "er", "sie", "es"],
+    "hast": ["du"], "bist": ["du"], "warst": ["du"], "wirst": ["du"], "kannst": ["du"], "musst": ["du"], "willst": ["du"],
+    "hat": ["er", "sie", "es", "man"], "ist": ["er", "sie", "es", "man"], "wird": ["er", "sie", "es", "man"],
+    "haben": ["wir", "sie", "Sie"], "sind": ["wir", "sie", "Sie"], "waren": ["wir", "sie", "Sie"], "werden": ["wir", "sie", "Sie"], "können": ["wir", "sie", "Sie"], "müssen": ["wir", "sie", "Sie"],
+    "habt": ["ihr"], "seid": ["ihr"], "wart": ["ihr"], "werdet": ["ihr"], "könnt": ["ihr"], "müsst": ["ihr"],
 }
 
 MODAL_INF_FORMS = {
@@ -174,11 +240,27 @@ class SymbolicSlotAnalyzer:
         # Extract active sentence / clause tokens
         sent_parts = re.split(r"[.!?\n;]+", context_before_prefix)
         active_sentence = sent_parts[-1] if sent_parts else context_before_prefix
+        ended_with_comma = bool(re.search(r",\s*$", active_sentence))
         clause_parts = re.split(r",\s*", active_sentence)
         active_clause = clause_parts[-1] if clause_parts else active_sentence
 
         words = [t for t in TOKEN_SPLIT_RE.findall(active_clause) if any(c.isalpha() for c in t)]
         words_lower = [w.lower() for w in words]
+
+        # Split at coordinating conjunction ('und', 'aber', 'oder', 'denn', 'sondern') when a new clause starts!
+        for idx_c in range(len(words_lower) - 1, 0, -1):
+            if words_lower[idx_c] in COORDINATING_CONJ:
+                tail_w = words[idx_c + 1 :]
+                tail_l = words_lower[idx_c + 1 :]
+                if tail_l and (
+                    tail_l[0] in {"ich", "du", "er", "sie", "es", "wir", "ihr", "man"}
+                    or tail_l[0] in V2_TOPICAL_ADVERBS
+                    or len(tail_l) >= 2
+                ):
+                    words = tail_w
+                    words_lower = tail_l
+                    active_clause = " ".join(tail_w)
+                    break
 
         # Inspect immediate right token if editing mid-sentence!
         m_right = WORD_HEAD_RE.search(right_text)
@@ -195,36 +277,49 @@ class SymbolicSlotAnalyzer:
 
         # Detect verbal bracket (Satzklammer) & governing main verb in clause
         has_perf_aux = any(w in PERF_AUX_FORMS for w in words_lower)
+        perf_aux_kind = (
+            "sein"
+            if any(w in SEIN_AUX_FORMS for w in words_lower)
+            else ("haben" if any(w in HABEN_AUX_FORMS for w in words_lower) else None)
+        )
         has_modal_aux = any(w in MODAL_INF_FORMS for w in words_lower)
         governing_verb_lemma: str | None = None
         governing_verb_valency: str | None = None
         has_any_verb = False
 
-        for w in words:
+        for w_idx, w in enumerate(words):
             wl = w.lower()
             if wl in PERF_AUX_FORMS or wl in MODAL_INF_FORMS:
                 has_any_verb = True
-                if wl in ("bin", "bist", "ist", "sind", "seid", "war", "waren", "werde", "wird"):
-                    governing_verb_lemma = governing_verb_lemma or ("sein" if wl != "werde" and wl != "wird" else "werden")
+                if wl in SEIN_AUX_FORMS:
+                    governing_verb_lemma = governing_verb_lemma or "sein"
+                    governing_verb_valency = governing_verb_valency or "Nom"
+                elif wl in HABEN_AUX_FORMS:
+                    governing_verb_lemma = governing_verb_lemma or "haben"
+                    governing_verb_valency = governing_verb_valency or "Acc"
+                continue
+            if wl in NON_VERB_WORDS or wl in DETERMINER_LOOKUP or wl in PREPOSITION_VALENCY or wl in ASCII_PREP_ALIASES or wl in CONTRACTIONS:
+                continue
+            # Inside a subordinate clause ('weil ich krank ___'), finite verbs appear at the very end, not mid-clause!
+            if is_subordinate and w_idx < len(words):
                 continue
             morphs = self.lexicon.analyze_morphology(w)
             verb_m = [m for m in morphs if m["category"] == "V"]
-            # Avoid treating capitalized nouns (e.g. 'Hund', 'Mann') or articles as verbs
-            if verb_m and (not w[0].isupper() or w == words[0]):
-                if wl not in DETERMINER_LOOKUP and wl not in PREPOSITION_VALENCY and wl not in CONTRACTIONS:
-                    has_any_verb = True
-                    v_lemma = verb_m[0]["lemma"].lower()
-                    governing_verb_lemma = v_lemma
-                    if v_lemma in COPULA_VERBS:
-                        governing_verb_valency = "Nom"
-                    elif v_lemma in DATIVE_VERBS:
-                        governing_verb_valency = "Dat"
-                    elif v_lemma in GENITIVE_VERBS:
-                        governing_verb_valency = "Gen"
-                    elif v_lemma in DITRANSITIVE_DAT_FIRST_VERBS:
-                        governing_verb_valency = "Dat+Acc"
-                    else:
-                        governing_verb_valency = "Acc"
+            # Avoid treating capitalized nouns (e.g. 'Hund', 'Mann') or pure adjectives as finite verbs
+            if verb_m and (not w[0].isupper() or w_idx == 0):
+                has_any_verb = True
+                v_lemma = verb_m[0]["lemma"].lower()
+                governing_verb_lemma = v_lemma
+                if v_lemma in COPULA_VERBS:
+                    governing_verb_valency = "Nom"
+                elif v_lemma in DATIVE_VERBS:
+                    governing_verb_valency = "Dat"
+                elif v_lemma in GENITIVE_VERBS:
+                    governing_verb_valency = "Gen"
+                elif v_lemma in DITRANSITIVE_DAT_FIRST_VERBS:
+                    governing_verb_valency = "Dat+Acc"
+                else:
+                    governing_verb_valency = "Acc"
 
         slot: dict[str, Any] = {
             "current_prefix": current_prefix,
@@ -233,6 +328,7 @@ class SymbolicSlotAnalyzer:
             "clause_words_lower": words_lower,
             "governing_verb_lemma": governing_verb_lemma,
             "governing_verb_valency": governing_verb_valency,
+            "perf_aux_kind": perf_aux_kind,
             "has_motion_verb": has_motion_verb,
             "right_word": right_word,
             "is_subordinate": is_subordinate,
@@ -247,12 +343,17 @@ class SymbolicSlotAnalyzer:
         }
 
         prev1 = words[-1] if len(words) >= 1 else ""
-        prev1_l = prev1.lower()
+        prev1_l = ASCII_PREP_ALIASES.get(prev1.lower(), prev1.lower())
         prev2 = words[-2] if len(words) >= 2 else ""
-        prev2_l = prev2.lower()
+        prev2_l = ASCII_PREP_ALIASES.get(prev2.lower(), prev2.lower())
 
-        # 1. Clause-initial position (empty clause -> Subject / Topic in Nominativ)
+        # 1. Clause-initial position (after comma -> conjunctions; start of sentence -> Subject / Topic in Nominativ)
         if not words:
+            if ended_with_comma:
+                slot["expected_role"] = "after_comma_clause_start"
+                slot["expected_case"] = "Nom"
+                slot["slot_reason"] = "After comma -> Clause connector (weil/dass/obwohl: Verb am Ende; aber/denn: Verb Pos. 2)"
+                return slot
             slot["expected_role"] = "subject_start"
             slot["expected_case"] = "Nom"
             slot["include_article_on_en_noun"] = True
@@ -377,20 +478,51 @@ class SymbolicSlotAnalyzer:
                 sub_slot["slot_reason"] = f"After '{prev2} {prev1}' -> Noun agreeing in {CASE_LABELS_DE.get(sub_slot['expected_case'] or 'Nom', '')}"
                 return sub_slot
 
-        # 7. V2 Finite Verb Slot in Main Clause (e.g., 'Ich ___', 'Der kleine Hund ___')
+        # 7. V2 Finite Verb Slot in Main Clause (e.g., 'Ich ___', 'Der kleine Hund ___', or topical adverb 'Heute ___')
         if not is_subordinate and not has_any_verb:
+            if len(words) == 1 and words_lower[0] in V2_TOPICAL_ADVERBS:
+                slot["expected_role"] = "v2_finite_verb_any_person"
+                slot["expected_verb_slot"] = "pres_1sg"
+                slot["allowed_verb_slots"] = ["pres_1sg", "pres_3sg", "pres_1pl", "pres_2sg"]
+                slot["slot_reason"] = f"German V2 inversion after '{words[0]}' -> Conjugated verb in Pos. 2 (subject follows!)"
+                return slot
             person_slot = self._subject_person_slot(words)
             slot["expected_role"] = "v2_finite_verb"
             slot["expected_verb_slot"] = person_slot
             slot["slot_reason"] = f"German V2 main-clause verb position -> Finite verb ({person_slot}) matching subject '{' '.join(words)}'"
             return slot
 
-        # 8. Satzklammer Right-Bracket Check (Auxiliary -> Partizip II, Modal/werde -> Infinitiv)
+        # 7b. Subject immediately after Adverb + Verb inversion (e.g., 'Gestern habe ___', 'Heute gehe ___')
+        if not is_subordinate and len(words) == 2 and words_lower[0] in V2_TOPICAL_ADVERBS and has_any_verb:
+            slot["expected_role"] = "inverted_subject"
+            slot["expected_case"] = "Nom"
+            slot["inverted_verb"] = words_lower[1]
+            slot["include_article_on_en_noun"] = True
+            slot["slot_reason"] = f"Subject-verb inversion ('{words[0]} {words[1]} ...') -> Nominativ Subject in Pos. 3"
+            return slot
+
+        # 8. Subordinate Clause (Nebensatz: Verb-Endstellung! e.g. 'weil ich krank ___', 'dass er das Buch gel___')
+        if is_subordinate and len(words) >= 2:
+            subj_slot = self._subject_person_slot(words[1:])
+            if len(words) >= 3:
+                slot["expected_role"] = "nebensatz_final_verb"
+                slot["expected_verb_slot"] = subj_slot
+                slot["also_allow_pp2"] = True
+                slot["slot_reason"] = f"Nebensatz ('{words[0]} ...') -> Verb am Ende ({subj_slot} or Partizip II + aux)"
+            else:
+                slot["expected_role"] = "nebensatz_midfield"
+                slot["expected_verb_slot"] = subj_slot
+                slot["expected_case"] = "Acc"
+                slot["slot_reason"] = f"Nebensatz ('{words[0]} {words[1]} ...') -> Object/Adverbial/Adjective, then verb at the end"
+            return slot
+
+        # 9. Satzklammer Right-Bracket Check (Auxiliary -> Partizip II, Modal/werde -> Infinitiv)
         # Trigger strongly when clause already has object/adverbial material (len >= 3) or user starts typing ge-...
         if has_perf_aux and (len(words) >= 3 or current_prefix.lower().startswith("ge")):
             slot["expected_role"] = "satzklammer_pp2"
             slot["expected_verb_slot"] = "pp2"
-            slot["slot_reason"] = "German Satzklammer (perfect auxiliary in V2) -> Partizip II verb or object/adverbial"
+            aux_lbl = f"mit '{perf_aux_kind}'" if perf_aux_kind else ""
+            slot["slot_reason"] = f"German Satzklammer (Perfekt {aux_lbl}) -> Partizip II verb at the end"
             if not current_prefix.lower().startswith("ge") and len(words) <= 2:
                 slot["expected_case"] = "Acc"
             return slot
@@ -398,26 +530,26 @@ class SymbolicSlotAnalyzer:
         if has_modal_aux and len(words) >= 3:
             slot["expected_role"] = "satzklammer_inf"
             slot["expected_verb_slot"] = "inf"
-            slot["slot_reason"] = "German Satzklammer (modal/future auxiliary in V2) -> Clause-final Infinitiv or complement"
+            slot["slot_reason"] = "German Satzklammer (Modal/Futur in Pos. 2) -> Clause-final Infinitiv verb"
             return slot
 
-        # 9. Immediately after Finite Verb -> Governed Case Object (Dativ after helfen, Akkusativ after sehen, etc.)
+        # 10. Immediately after Finite Verb -> Governed Case Object (Dativ after helfen, Akkusativ after sehen, etc.)
         if governing_verb_valency:
             if governing_verb_valency == "Dat":
                 slot["expected_role"] = "verb_object"
                 slot["expected_case"] = "Dat"
                 slot["include_article_on_en_noun"] = True
-                slot["slot_reason"] = f"Verb '{governing_verb_lemma}' governs Dativ object"
+                slot["slot_reason"] = f"Dativ-Verb '{governing_verb_lemma}' -> governs Dativ object"
             elif governing_verb_valency == "Gen":
                 slot["expected_role"] = "verb_object"
                 slot["expected_case"] = "Gen"
                 slot["include_article_on_en_noun"] = True
-                slot["slot_reason"] = f"Verb '{governing_verb_lemma}' governs Genitiv object"
+                slot["slot_reason"] = f"Genitiv-Verb '{governing_verb_lemma}' -> governs Genitiv object"
             elif governing_verb_valency == "Nom":
                 slot["expected_role"] = "predicate_nominal"
                 slot["expected_case"] = "Nom"
                 slot["include_article_on_en_noun"] = True
-                slot["slot_reason"] = f"Copula '{governing_verb_lemma}' takes Predicate Nominativ / Adjective"
+                slot["slot_reason"] = f"Copula '{governing_verb_lemma}' -> Predicate Nominativ or Adjective"
             elif governing_verb_valency == "Dat+Acc":
                 already_has_dat = any(w in ("mir", "dir", "ihm", "ihr", "uns", "euch", "ihnen", "dem", "einem", "meinem", "der", "einer") for w in words_lower[1:])
                 target_c = "Acc" if already_has_dat else "Dat"
@@ -438,10 +570,6 @@ class SymbolicSlotAnalyzer:
                 slot["expected_gender"] = right_noun_info.get("gender")
                 slot["expected_number"] = right_noun_info.get("number")
             return slot
-
-        if is_subordinate and len(words) >= 2:
-            slot["expected_verb_slot"] = self._subject_person_slot(words[1:])
-            slot["slot_reason"] = f"Subordinate clause ('{words[0]} ...') -> Arguments followed by clause-final conjugated verb"
 
         return slot
 
@@ -510,7 +638,7 @@ class CausalQwenRanker:
         top_vals, top_idxs = torch.topk(vals, k=min(250, len(self._space_word_tokens)))
         for lp, idx in zip(top_vals.tolist(), top_idxs.tolist()):
             word = self._space_word_tokens[idx][1]
-            if pfx and not word.lower().startswith(pfx):
+            if pfx and not matches_german_prefix(word, pfx):
                 continue
             scored.append((word, float(lp)))
             if len(scored) >= top_k:
@@ -643,7 +771,7 @@ class MaskedGermanBertRanker:
         scored: list[tuple[str, float]] = []
         for lp, idx in zip(top_vals.tolist(), top_idxs.tolist()):
             w = self._whole_word_ids[idx][1]
-            if pfx and not w.lower().startswith(pfx):
+            if pfx and not matches_german_prefix(w, pfx):
                 continue
             scored.append((w, float(lp)))
             if len(scored) >= top_k:
@@ -782,7 +910,7 @@ class NeuroSymbolicPrompter:
         allowed_cases = [outer_case]
 
         before_words = outer_slot.get("clause_words_lower") or []
-        last_before = before_words[-1] if before_words else ""
+        last_before = ASCII_PREP_ALIASES.get(before_words[-1], before_words[-1]) if before_words else ""
         if last_before in PREPOSITION_VALENCY:
             gov_c, _ = PREPOSITION_VALENCY[last_before]
             if "|" in gov_c and not outer_slot.get("has_motion_verb"):
@@ -907,17 +1035,14 @@ class NeuroSymbolicPrompter:
         noun_paradigm: dict[str, Any],
         lemma: str,
         typed_surface: str = "",
+        typed_prefix: str = "",
     ) -> dict[str, Any]:
-        """Check if the preceding article/possessive (and optional adjective) is valid for this noun in the sentence."""
+        """Check if the preceding article/possessive (and optional adjective) is valid for this noun in the sentence.
+        Handles both Singular and Plural agreement (e.g. 'mit den Kind' -> Dativ Plural 'Kindern' is VALID!).
+        """
         gender = noun_paradigm.get("gender") or "Masc"
         nom_pl = noun_paradigm.get("nom_pl") or "—"
         dat_pl = noun_paradigm.get("dat_pl") or "—"
-        is_plur = bool(
-            typed_surface
-            and nom_pl != "—"
-            and (typed_surface.lower() == nom_pl.lower() or typed_surface.lower() == dat_pl.lower())
-        )
-        g_key = "Plur" if is_plur else gender
         base_art = GENDER_ARTICLES.get(gender, "der")
         base_label = f"{base_art} {lemma}"
 
@@ -925,10 +1050,39 @@ class NeuroSymbolicPrompter:
         det_readings = [] if prev_det.get("is_accidental_pronoun") else DETERMINER_LOOKUP.get(det_low, [])
         allowed_cases = prev_det["allowed_cases"]
 
+        # Determine if surface or prefix matches plural form
+        explicit_plur = bool(
+            typed_surface
+            and nom_pl != "—"
+            and (typed_surface.lower() == nom_pl.lower() or typed_surface.lower() == dat_pl.lower())
+            and typed_surface.lower() != lemma.lower()
+        )
+        prefix_can_be_plur = bool(
+            nom_pl != "—"
+            and (nom_pl.lower() != lemma.lower() or "Gen" not in allowed_cases)
+            and (
+                not typed_prefix
+                or matches_german_prefix(nom_pl, typed_prefix)
+                or matches_german_prefix(dat_pl, typed_prefix)
+            )
+        )
+
+        # Try matching determiner readings against Singular first (unless explicit_plur), then Plural if prefix fits!
+        check_order = [("Plur", True), (gender, False)] if explicit_plur else [(gender, False), ("Plur", True)]
         matched_case: str | None = None
-        for r_case, r_g, _, _ in det_readings:
-            if r_case in allowed_cases and r_g == g_key:
-                matched_case = r_case
+        is_plur = explicit_plur
+        g_key = "Plur" if explicit_plur else gender
+
+        for cand_g, cand_plur in check_order:
+            if cand_plur and not prefix_can_be_plur:
+                continue
+            for r_case, r_g, _, _ in det_readings:
+                if r_case in allowed_cases and r_g == cand_g:
+                    matched_case = r_case
+                    is_plur = cand_plur
+                    g_key = cand_g
+                    break
+            if matched_case is not None:
                 break
 
         # Also check adjective ending if an adjective stands between det and noun!
@@ -949,6 +1103,7 @@ class NeuroSymbolicPrompter:
             inflected_noun = noun_paradigm.get(n_col)
             if not inflected_noun or inflected_noun == "—":
                 inflected_noun = lemma
+            num_lbl = "Plur" if is_plur else "Sing"
             return {
                 "valid": True,
                 "matched_case": matched_case,
@@ -965,7 +1120,7 @@ class NeuroSymbolicPrompter:
                     "base_article": base_label,
                     "case": matched_case,
                     "case_label": CASE_LABELS_DE[matched_case],
-                    "message": f"✓ '{prev_det['det_text']}' ist korrekt ({CASE_LABELS_DE[matched_case]} · Basis: {base_label})",
+                    "message": f"✓ '{prev_det['det_text']}' ist korrekt ({CASE_LABELS_DE[matched_case]} {num_lbl} · Basis: {base_label})",
                 },
             }
 
@@ -1019,9 +1174,9 @@ class NeuroSymbolicPrompter:
         ) -> None:
             if not word or word == "—":
                 return
-            if pfx_low and not word.lower().startswith(pfx_low):
+            if pfx_low and not matches_german_prefix(word, pfx_low):
                 return
-            if pfx_low and word.lower() == pfx_low and len(pfx_low) <= 3 and pos not in ("article", "pronoun", "preposition"):
+            if pfx_low and word.lower() == pfx_low and len(pfx_low) <= 3 and pos not in ("article", "pronoun", "preposition", "conjunction"):
                 return
             # Capitalize sentence-initial tokens automatically
             if role == "subject_start" and _is_sentence_initial(slot["context_before_prefix"]):
@@ -1040,6 +1195,20 @@ class NeuroSymbolicPrompter:
                 "grammar_bonus": grammar_bonus,
                 "lexical_prior": lexical_prior,
             }
+
+        # -1. Comma Clause Connectors ('Ich lerne Deutsch, ___' -> weil, dass, aber, obwohl, wenn...)
+        if role == "after_comma_clause_start":
+            for conj, en_gl, c_note in COMMA_CONJUNCTIONS:
+                _add(conj, "conjunction", en_gl, c_note, lemma=conj, grammar_bonus=3.8, lexical_prior=1.1)
+
+        # -0.5. Subject-Verb Inversion ('Gestern habe ___' -> ich matched to 'habe'!)
+        if role == "inverted_subject":
+            inv_v = slot.get("inverted_verb") or ""
+            matched_pro = FINITE_VERB_TO_SUBJECTS.get(inv_v, ["ich", "wir", "er", "sie", "du"])
+            for p_w in matched_pro:
+                _add(p_w, "pronoun", "Nominativ Subject (Inversion)", f"Subjekt · Nominativ (nach '{inv_v}')", lemma=p_w, grammar_bonus=4.2, lexical_prior=1.3)
+            for det in resolve_determiner_candidates("Nom", None, prefix=prefix):
+                _add(det["word"], "article", det["gloss_en"], f"Subjekt · Nominativ ({det['gender']})", lemma=det["lemma"], grammar_bonus=2.6, lexical_prior=0.9)
 
         # 0. Prepositions when editing mid-sentence before an already-present determiner (e.g., '___ dem Zug')
         if role == "preposition_before_np":
@@ -1086,7 +1255,37 @@ class NeuroSymbolicPrompter:
 
         # 2. Nouns + Inflected Adjectives after an Article / Contraction / Adjective!
         if role in ("noun_or_adj_after_det", "noun_after_adj") and exp_case:
+            # When typing a lowercase prefix after a determiner ('ein neu', 'dem neu', 'dem alt'),
+            # prioritize attributive adjectives FIRST so they are never truncated by the noun pool!
+            if role == "noun_or_adj_after_det" and (prefix and prefix[0].islower()):
+                adj_targets = (
+                    ["Plur"]
+                    if exp_num == "Plur"
+                    else (allowed_genders if allowed_genders else ["Masc"])
+                )
+                decl_lbl = "schwach" if det_type == "definite" else ("gemischt" if det_type == "indefinite" else "stark")
+                adj_pool: list[tuple[str, str]] = [
+                    (ar["lemma"], ar["primary_gloss"])
+                    for ar in self.lexicon.query_adjective_candidates(prefix, limit=10)
+                ]
+                for a_lem, a_en in COMMON_ADJECTIVES:
+                    if not any(x[0] == a_lem for x in adj_pool):
+                        adj_pool.append((a_lem, a_en))
+                for adj_lemma, adj_en in adj_pool:
+                    for tg in adj_targets:
+                        inf_adj = inflect_adjective(adj_lemma, exp_case, tg, det_type=det_type)
+                        _add(
+                            inf_adj,
+                            "adjective",
+                            adj_en,
+                            f"Adjektiv ({decl_lbl} · {CASE_LABELS_DE[exp_case]} {tg})",
+                            lemma=adj_lemma,
+                            grammar_bonus=4.2,
+                            lexical_prior=1.0,
+                        )
+
             genders_to_query = allowed_genders if allowed_genders else [None]
+            per_g_limit = max(6, 12 // max(len(genders_to_query), 1))
             for g_q in genders_to_query:
                 n_rows = self.lexicon.query_german_candidates(
                     prefix=prefix,
@@ -1094,7 +1293,7 @@ class NeuroSymbolicPrompter:
                     gram_case=exp_case,
                     gender=g_q,
                     number=exp_num,
-                    limit=12,
+                    limit=per_g_limit,
                 )
                 for r in n_rows:
                     art_nom = r.get("article") or "der"
@@ -1104,68 +1303,89 @@ class NeuroSymbolicPrompter:
                         r["primary_gloss"],
                         f"{CASE_LABELS_DE[exp_case]} {r.get('number') or ''} · {art_nom} {r['lemma']}",
                         lemma=r["lemma"],
-                        grammar_bonus=3.6,
+                        grammar_bonus=3.6 if not (prefix and prefix[0].islower()) else 2.2,
                         lexical_prior=min(1.5, math.log1p(int(r.get("sense_count") or 1)) * 0.4),
                     )
-            if role == "noun_or_adj_after_det":
+            if role == "noun_or_adj_after_det" and not (prefix and prefix[0].islower()):
                 target_g = "Plur" if exp_num == "Plur" else (allowed_genders[0] if allowed_genders else "Masc")
+                decl_lbl = "schwach" if det_type == "definite" else ("gemischt" if det_type == "indefinite" else "stark")
                 for adj_lemma, adj_en in COMMON_ADJECTIVES:
                     inf_adj = inflect_adjective(adj_lemma, exp_case, target_g, det_type=det_type)
                     _add(
                         inf_adj,
                         "adjective",
                         adj_en,
-                        f"Adjektiv ({det_type} · {CASE_LABELS_DE[exp_case]})",
+                        f"Adjektiv ({decl_lbl} · {CASE_LABELS_DE[exp_case]} {target_g})",
                         lemma=adj_lemma,
                         grammar_bonus=2.8,
-                        lexical_prior=0.7,
+                        lexical_prior=0.8,
                     )
 
-        # 3. Conjugated V2 Verb, Infinitiv, or Partizip II (Satzklammer!)
+        # 3. Conjugated V2 Verb, Nebensatz Verb-Final, Infinitiv, or Partizip II (Satzklammer!)
         if exp_vslot:
-            v_rows = self.lexicon.query_german_candidates(
-                prefix=prefix,
-                pos_filter="verb",
-                verb_slot=exp_vslot,
-                limit=14,
-            )
-            slot_nice = {
-                "inf": "Infinitiv",
-                "pp2": "Partizip II (Satzklammer)",
-                "pres_1sg": "Präsens 1.Sg",
-                "pres_2sg": "Präsens 2.Sg",
+            v_slots_to_query = slot.get("allowed_verb_slots") or [exp_vslot]
+            if slot.get("also_allow_pp2") and "pp2" not in v_slots_to_query:
+                v_slots_to_query = list(v_slots_to_query) + ["pp2"]
+            aux_filt = slot.get("perf_aux_kind") if role == "satzklammer_pp2" else None
+
+            slot_nice_map = {
+                "inf": "Infinitiv (Satzklammer)",
+                "pp2": f"Partizip II (Perfekt mit '{aux_filt}')" if aux_filt else "Partizip II (Satzklammer)",
+                "pres_1sg": "Präsens 1.Sg (ich)",
+                "pres_2sg": "Präsens 2.Sg (du)",
                 "pres_3sg": "Präsens 3.Sg",
-                "pres_1pl": "Präsens 1.Pl",
-                "pres_2pl": "Präsens 2.Pl",
-                "pres_3pl": "Präsens 3.Pl",
-            }.get(exp_vslot, exp_vslot)
-            for r in v_rows:
-                val_badge = f" · +{r['valency']}" if r.get("valency") in ("Dat", "Gen", "Dat+Acc") else ""
-                _add(
-                    r["form"],
-                    "verb",
-                    r["primary_gloss"],
-                    f"{slot_nice}{val_badge}",
-                    lemma=r["lemma"],
-                    grammar_bonus=3.4 if role in ("v2_finite_verb", "infinitive_after_zu", "satzklammer_pp2", "satzklammer_inf") else 2.2,
-                    lexical_prior=min(1.5, math.log1p(int(r.get("sense_count") or 1)) * 0.4),
+                "pres_1pl": "Präsens 1.Pl (wir)",
+                "pres_2pl": "Präsens 2.Pl (ihr)",
+                "pres_3pl": "Präsens 3.Pl (sie/Sie)",
+            }
+
+            for vs in v_slots_to_query:
+                v_rows = self.lexicon.query_german_candidates(
+                    prefix=prefix,
+                    pos_filter="verb",
+                    verb_slot=vs,
+                    auxiliary_filter=(aux_filt if vs == "pp2" else None),
+                    limit=18,
                 )
-            # Also include auxiliaries & modals in V2!
-            if role == "v2_finite_verb":
+                slot_nice = slot_nice_map.get(vs, vs)
+                for r in v_rows:
+                    val_badge = f" · +{r['valency']}" if r.get("valency") in ("Dat", "Gen", "Dat+Acc") else ""
+                    core_boost = 0.6 if r["lemma"] in B1_CORE_LEMMAS else 0.0
+                    base_b = (
+                        3.7
+                        if role in ("v2_finite_verb", "v2_finite_verb_any_person", "infinitive_after_zu", "satzklammer_pp2", "satzklammer_inf", "nebensatz_final_verb")
+                        else 2.2
+                    )
+                    _add(
+                        r["form"],
+                        "verb",
+                        r["primary_gloss"],
+                        f"{slot_nice}{val_badge}",
+                        lemma=r["lemma"],
+                        grammar_bonus=base_b + core_boost,
+                        lexical_prior=min(1.5, math.log1p(int(r.get("sense_count") or 1)) * 0.4),
+                    )
+
+            # Include auxiliaries, copulas & modals in V2 and Nebensatz Verb-Endstellung!
+            if role in ("v2_finite_verb", "v2_finite_verb_any_person", "nebensatz_final_verb"):
                 v2_helpers = {
-                    "pres_1sg": [("habe", "haben", "have (Perfekt aux)"), ("bin", "sein", "am (Perfekt aux / copula)"), ("kann", "können", "can"), ("möchte", "mögen", "would like to"), ("muss", "müssen", "must"), ("werde", "werden", "will (Futur I)")],
-                    "pres_2sg": [("hast", "haben", "have"), ("bist", "sein", "are"), ("kannst", "können", "can"), ("musst", "müssen", "must"), ("wirst", "werden", "will")],
-                    "pres_3sg": [("hat", "haben", "has"), ("ist", "sein", "is"), ("kann", "können", "can"), ("muss", "müssen", "must"), ("wird", "werden", "will / becomes")],
-                    "pres_1pl": [("haben", "haben", "have"), ("sind", "sein", "are"), ("können", "können", "can"), ("müssen", "müssen", "must"), ("werden", "werden", "will")],
-                    "pres_2pl": [("habt", "haben", "have"), ("seid", "sein", "are"), ("könnt", "können", "can"), ("müsst", "müssen", "must")],
-                    "pres_3pl": [("haben", "haben", "have"), ("sind", "sein", "are"), ("können", "können", "can"), ("müssen", "müssen", "must")],
+                    "pres_1sg": [("bin", "sein", "am (copula / Perfekt)"), ("war", "sein", "was"), ("habe", "haben", "have"), ("bleibe", "bleiben", "stay"), ("kann", "können", "can"), ("möchte", "mögen", "would like to"), ("muss", "müssen", "must"), ("will", "wollen", "want to"), ("werde", "werden", "will / become")],
+                    "pres_2sg": [("bist", "sein", "are"), ("warst", "sein", "were"), ("hast", "haben", "have"), ("kannst", "können", "can"), ("möchtest", "mögen", "would like to"), ("musst", "müssen", "must"), ("wirst", "werden", "will")],
+                    "pres_3sg": [("ist", "sein", "is"), ("war", "sein", "was"), ("hat", "haben", "has"), ("bleibt", "bleiben", "stays"), ("kann", "können", "can"), ("möchte", "mögen", "would like to"), ("muss", "müssen", "must"), ("wird", "werden", "will / becomes")],
+                    "pres_1pl": [("sind", "sein", "are"), ("waren", "sein", "were"), ("haben", "haben", "have"), ("können", "können", "can"), ("möchten", "mögen", "would like to"), ("müssen", "müssen", "must"), ("werden", "werden", "will")],
+                    "pres_2pl": [("seid", "sein", "are"), ("habt", "haben", "have"), ("könnt", "können", "can"), ("müsst", "müssen", "must")],
+                    "pres_3pl": [("sind", "sein", "are"), ("waren", "sein", "were"), ("haben", "haben", "have"), ("können", "können", "can"), ("müssen", "müssen", "must")],
                 }
-                for wf, lem, gl in v2_helpers.get(exp_vslot, []):
-                    _add(wf, "verb", gl, f"Aux/Modal · {slot_nice}", lemma=lem, grammar_bonus=3.5, lexical_prior=1.3)
+                for vs in v_slots_to_query:
+                    if vs not in v2_helpers:
+                        continue
+                    slot_nice = slot_nice_map.get(vs, vs)
+                    for wf, lem, gl in v2_helpers[vs]:
+                        _add(wf, "verb", gl, f"Aux/Modal · {slot_nice}", lemma=lem, grammar_bonus=3.9, lexical_prior=1.3)
 
         # 4. General Prefix Completion from SQLite Lexicon when user is mid-word
-        if prefix and len(pool) < 18:
-            gen_rows = self.lexicon.query_german_candidates(prefix=prefix, limit=14)
+        if prefix and len(pool) < 18 and role not in ("satzklammer_inf", "infinitive_after_zu"):
+            gen_rows = self.lexicon.query_german_candidates(prefix=prefix, limit=16)
             for r in gen_rows:
                 # Filter out nouns of incompatible gender/case right after an unambiguous determiner!
                 if role in ("noun_or_adj_after_det", "noun_after_adj") and r["pos"] == "noun":
@@ -1173,6 +1393,9 @@ class NeuroSymbolicPrompter:
                         continue
                     if allowed_genders and r.get("gender") and r["gender"] not in allowed_genders:
                         continue
+                # In Nebensatz verb-final, avoid noise nouns when typing lowercase verb prefix
+                if role == "nebensatz_final_verb" and r["pos"] == "noun" and prefix[0].islower():
+                    continue
                 badge_bits = [r["pos"]]
                 if r.get("gram_case"):
                     badge_bits.append(CASE_LABELS_DE.get(r["gram_case"], r["gram_case"]))
@@ -1199,8 +1422,21 @@ class NeuroSymbolicPrompter:
                 pool[lm_word]["grammar_bonus"] += 0.6
                 continue
             morphs = self.lexicon.analyze_morphology(lm_word)
+            # Strict modal/zu Infinitiv enforcement: never suggest conjugated finite forms like 'mache'/'macht'!
+            if role in ("satzklammer_inf", "infinitive_after_zu"):
+                is_inf = any(m["category"] == "V" and m["lemma"].lower() == lm_word.lower() for m in morphs)
+                if not is_inf:
+                    continue
+            # Strict Perfekt auxiliary enforcement ('bin ...' -> reject haben-only participles!)
+            elif role == "satzklammer_pp2" and slot.get("perf_aux_kind"):
+                is_pp = any(m["category"] == "V" and m["tense"] == "ppast" for m in morphs)
+                if is_pp:
+                    p_chk = self.lexicon.get_full_paradigm(lm_word, prefer_pos="verb")
+                    aux_s = (p_chk.get("lexeme") or {}).get("auxiliary") or ""
+                    if aux_s and slot["perf_aux_kind"] not in aux_s:
+                        continue
             # Check symbolic compatibility when inside a strict determiner-noun slot!
-            if role in ("noun_or_adj_after_det", "noun_after_adj") and exp_case:
+            elif role in ("noun_or_adj_after_det", "noun_after_adj") and exp_case:
                 c_low = exp_case.lower()
                 g_low_set = {g.lower() for g in allowed_genders} if allowed_genders else set()
                 compatible = False
@@ -1242,7 +1478,7 @@ class NeuroSymbolicPrompter:
                 lexical_prior=0.8,
             )
 
-        return list(pool.values())[:20]
+        return list(pool.values())[:24]
 
     def suggest_german(
         self,
@@ -1270,21 +1506,75 @@ class NeuroSymbolicPrompter:
         prev_determiner_check: dict[str, Any] | None = None
         special_noun_items: list[dict[str, Any]] = []
 
-        # Check if user is typing a German noun prefix (e.g., 'Aut', 'Hund', 'Student', or lowercase 'aut' >= 3 chars)
+        # Detect if user is typing a lowercase attributive adjective after a determiner (e.g. 'einen neu', 'dem alt', 'ein schoen')
+        is_lowercase_adj_after_det = False
+        if prev_det is not None and prefix and prefix[0].islower() and not prev_det.get("adj_text"):
+            adj_hits = self.lexicon.query_adjective_candidates(prefix, limit=5)
+            is_exact_core_noun = any(w.lower() == prefix.lower() for w in B1_CORE_LEMMAS if w[0].isupper())
+            if adj_hits and not is_exact_core_noun:
+                top_adj = adj_hits[0]["lemma"]
+                if top_adj in B1_CORE_LEMMAS or len(top_adj) <= len(prefix) + 3:
+                    is_lowercase_adj_after_det = True
+                    # Validate that prev_det itself is compatible with the sentence's allowed case(s)
+                    det_low = prev_det.get("det_only_text", prev_det["det_text"]).lower()
+                    det_readings = DETERMINER_LOOKUP.get(det_low, [])
+                    valid_det_cases = [r[0] for r in det_readings if r[0] in prev_det["allowed_cases"]]
+                    if valid_det_cases:
+                        c_ok = valid_det_cases[0]
+                        prev_determiner_check = {
+                            "status": "valid",
+                            "det_text": prev_det["det_text"],
+                            "span": prev_det["det_span"],
+                            "noun_lemma": "",
+                            "base_article": "",
+                            "case": c_ok,
+                            "case_label": CASE_LABELS_DE[c_ok],
+                            "message": f"✓ '{prev_det['det_text']}' passt ({CASE_LABELS_DE[c_ok]}) — Adjektivendung wählen",
+                        }
+
+        # Check if user is typing a German noun prefix (e.g. 'Aut', 'Hund', 'Buech', lowercase 'aut', or 2-char core noun 'bu')
+        non_noun_roles = {
+            "v2_finite_verb",
+            "v2_finite_verb_any_person",
+            "inverted_subject",
+            "nebensatz_final_verb",
+            "infinitive_after_zu",
+            "satzklammer_pp2",
+            "satzklammer_inf",
+            "preposition_before_np",
+            "after_comma_clause_start",
+        }
+        pfx_low_clean = prefix.lower()
         is_likely_noun_typing = bool(
             prefix
+            and not is_lowercase_adj_after_det
+            and slot["expected_role"] not in non_noun_roles
             and (
                 (prefix[0].isupper() and len(prefix) >= 2)
-                or (len(prefix) >= 3 and prefix.lower() not in DETERMINER_LOOKUP and prefix.lower() not in PREPOSITION_VALENCY)
+                or (
+                    len(prefix) >= 3
+                    and pfx_low_clean not in DETERMINER_LOOKUP
+                    and pfx_low_clean not in PREPOSITION_VALENCY
+                    and pfx_low_clean not in ASCII_PREP_ALIASES
+                )
+                or (
+                    len(prefix) == 2
+                    and prev_det is None
+                    and pfx_low_clean not in DETERMINER_LOOKUP
+                    and pfx_low_clean not in PREPOSITION_VALENCY
+                    and pfx_low_clean not in {"de", "di", "da", "ei", "me", "se", "un", "ih", "zu", "in", "im", "an", "am", "au", "mi", "vo", "be", "na", "fü", "fu", "üb", "ue"}
+                    and slot["expected_role"] in ("verb_object", "after_preposition", "subject_start", "predicate_nominal")
+                )
             )
         )
 
         if is_likely_noun_typing:
-            raw_noun_hits = self.lexicon.query_german_candidates(prefix=prefix, pos_filter="noun", limit=14)
-            # Deduplicate by noun lemma preserving rank order
+            raw_noun_hits = self.lexicon.query_german_candidates(prefix=prefix, pos_filter="noun", limit=18)
             noun_lemmas: list[dict[str, Any]] = []
             seen_n_lemmas: set[str] = set()
             for nh in raw_noun_hits:
+                if len(prefix) == 2 and prefix[0].islower() and nh["lemma"] not in B1_CORE_LEMMAS:
+                    continue
                 if nh["lemma"] not in seen_n_lemmas:
                     seen_n_lemmas.add(nh["lemma"])
                     noun_lemmas.append(nh)
@@ -1293,39 +1583,41 @@ class NeuroSymbolicPrompter:
 
             if noun_lemmas:
                 if prev_det is not None:
-                    # CASE A: User already wrote a preceding article/possessive (e.g. 'das Aut' or 'der Aut' or 'meine Aut')!
+                    # CASE A: User already wrote a preceding article/possessive (e.g. 'das Aut', 'der Aut', 'mit den Kind')!
                     for n_idx, nh in enumerate(noun_lemmas):
-                        p_full = self.lexicon.get_full_paradigm(nh["lemma"])
+                        p_full = self.lexicon.get_full_paradigm(nh["lemma"], prefer_pos="noun")
                         np_info = p_full.get("noun_paradigm")
                         if not np_info:
                             continue
-                        eval_res = self._evaluate_noun_with_prev_det(prev_det, np_info, nh["lemma"], typed_surface=nh["form"])
-                        if n_idx == 0:
-                            prev_determiner_check = eval_res["check_info"]
-
+                        eval_res = self._evaluate_noun_with_prev_det(
+                            prev_det,
+                            np_info,
+                            nh["lemma"],
+                            typed_surface=nh["form"],
+                            typed_prefix=prefix,
+                        )
                         if eval_res["valid"]:
-                            # Preceding article is VALID -> green highlight + complete the inflected noun!
+                            num_lbl = "Plur" if eval_res["is_plural"] else "Sing"
                             special_noun_items.append(
                                 {
                                     "word": eval_res["inflected_noun"],
                                     "score_left_ctx": slot["context_before_prefix"],
                                     "replace_range": [default_replace_start, c_pos],
+                                    "_det_check": eval_res["check_info"],
                                     "lemma": nh["lemma"],
                                     "base_article": eval_res["base_article"],
                                     "pos": "noun",
                                     "gloss_en": nh["primary_gloss"],
-                                    "grammar_badge": f"✓ {prev_det['det_text']} {eval_res['inflected_noun']} ({CASE_LABELS_DE[eval_res['matched_case']]} · Basis: {eval_res['base_article']})",
-                                    "grammar_bonus": 4.4 - (0.25 * n_idx),
+                                    "grammar_badge": f"✓ {prev_det['det_text']} {eval_res['inflected_noun']} ({CASE_LABELS_DE[eval_res['matched_case']]} {num_lbl} · Basis: {eval_res['base_article']})",
+                                    "grammar_bonus": 4.6 - (0.25 * n_idx),
                                     "lexical_prior": min(1.5, math.log1p(int(nh.get("sense_count") or 1)) * 0.4),
                                 }
                             )
                         else:
-                            # Preceding article is WRONG -> prompt corrected 'das Auto' / 'mein Auto' / 'ein Auto' replacing wrong det + prefix!
                             base_fams = self._preferred_determiner_families(
                                 slot.get("clause_words_lower") or [],
                                 is_plural=eval_res["is_plural"],
                             )
-                            # Put the user's intended determiner family first (e.g. 'meine Aut' -> 'mein Auto' #1!)
                             ordered_fams = [prev_det["det_family"]] + [f for f in base_fams if f != prev_det["det_family"]]
                             fixes = self._build_contextual_np_variants(
                                 noun_paradigm=np_info,
@@ -1344,6 +1636,7 @@ class NeuroSymbolicPrompter:
                                         "word": v["phrase"],
                                         "score_left_ctx": prev_det["context_before_det"],
                                         "replace_range": [prev_det["det_span"][0], c_pos],
+                                        "_det_check": eval_res["check_info"],
                                         "lemma": nh["lemma"],
                                         "base_article": v["base_article"],
                                         "pos": "noun_phrase",
@@ -1354,18 +1647,51 @@ class NeuroSymbolicPrompter:
                                     }
                                 )
 
-                elif slot["expected_role"] not in ("v2_finite_verb", "infinitive_after_zu", "satzklammer_pp2", "satzklammer_inf", "preposition_before_np"):
-                    # CASE B: User is typing a bare noun ('Aut' in 'Ich kaufe Aut' or 'mit Aut' or 'Aut ist schnell')
+                else:
+                    # CASE B: User is typing a bare noun ('Aut' in 'Ich kaufe Aut' or 'mit Aut' or 'Aut ist schnell' or 'Ich lese bu')
                     # -> Prompt 'das Auto', 'mein Auto', 'ein Auto' in the exact sentence case alongside 'Basis: das Auto'!
                     target_case = slot.get("expected_case") or "Nom"
                     is_sent_start = _is_sentence_initial(slot["context_before_prefix"])
+                    # Detect plural quantifier immediately before the bare noun (e.g. 'viele Buech' -> 'Bücher'!)
+                    clause_w_l = slot.get("clause_words_lower") or []
+                    after_plural_quant = bool(clause_w_l and clause_w_l[-1] in {"viele", "alle", "beide", "einige", "wenige", "mehrere", "manche", "zwei", "drei", "vier", "fünf", "sechs", "zehn"})
                     for n_idx, nh in enumerate(noun_lemmas[:3]):
-                        p_full = self.lexicon.get_full_paradigm(nh["lemma"])
+                        p_full = self.lexicon.get_full_paradigm(nh["lemma"], prefer_pos="noun")
                         np_info = p_full.get("noun_paradigm")
                         if not np_info:
                             continue
-                        is_plur = nh.get("number") == "Plur" and nh["form"] == np_info.get("nom_pl") and nh["form"] != np_info.get("nom_sg")
-                        fams = self._preferred_determiner_families(slot.get("clause_words_lower") or [], is_plural=is_plur)
+                        nom_pl = np_info.get("nom_pl") or "—"
+                        dat_pl = np_info.get("dat_pl") or "—"
+                        is_plur = bool(
+                            nom_pl != "—"
+                            and (
+                                after_plural_quant
+                                or (
+                                    nh["form"] in (nom_pl, dat_pl)
+                                    and nh["form"] != np_info.get("nom_sg")
+                                )
+                            )
+                        )
+                        if after_plural_quant and is_plur:
+                            # After 'viele / alle / zwei', suggest the inflected plural noun directly (no extra 'die'!)
+                            pl_form = np_info.get(f"{target_case.lower()}_pl") or nom_pl
+                            base_art = f"{GENDER_ARTICLES.get(np_info['gender'], 'der')} {nh['lemma']}"
+                            special_noun_items.append(
+                                {
+                                    "word": pl_form,
+                                    "score_left_ctx": slot["context_before_prefix"],
+                                    "replace_range": [default_replace_start, c_pos],
+                                    "lemma": nh["lemma"],
+                                    "base_article": base_art,
+                                    "pos": "noun",
+                                    "gloss_en": nh["primary_gloss"],
+                                    "grammar_badge": f"Plural ({CASE_LABELS_DE[target_case]}) · Basis: {base_art}",
+                                    "grammar_bonus": 5.5 - (0.3 * n_idx),
+                                    "lexical_prior": min(1.5, math.log1p(int(nh.get("sense_count") or 1)) * 0.4),
+                                }
+                            )
+                            continue
+                        fams = self._preferred_determiner_families(clause_w_l, is_plural=is_plur)
                         np_variants = self._build_contextual_np_variants(
                             noun_paradigm=np_info,
                             lemma=nh["lemma"],
@@ -1416,6 +1742,7 @@ class NeuroSymbolicPrompter:
                 "insert_text": sp["word"],
                 "display_word": sp["word"],
                 "replace_range": rr,
+                "_det_check": sp.get("_det_check"),
                 "lemma": sp["lemma"],
                 "base_article": sp.get("base_article"),
                 "pos": sp["pos"],
@@ -1425,6 +1752,12 @@ class NeuroSymbolicPrompter:
                 "grammar_bonus": round(sp["grammar_bonus"], 2),
                 "score": round(total_score, 3),
             }
+
+        # Determine prev_determiner_check from the highest-scoring noun candidate (if not already set by adj check)
+        if prev_determiner_check is None and ranked_map:
+            best_sp = max(ranked_map.values(), key=lambda x: x["score"])
+            if best_sp.get("_det_check") is not None:
+                prev_determiner_check = best_sp["_det_check"]
 
         # Suppress bare singular countable nouns when we already generated full Artikel/Possessiv + Nomen options!
         generated_np_lemmas = {sp["lemma"] for sp in special_noun_items if sp["pos"] == "noun_phrase"}
@@ -1454,6 +1787,8 @@ class NeuroSymbolicPrompter:
                 }
 
         ranked = sorted(ranked_map.values(), key=lambda x: x["score"], reverse=True)
+        for item in ranked:
+            item.pop("_det_check", None)
         top_replace_range = ranked[0]["replace_range"] if ranked else [default_replace_start, c_pos]
 
         return {

@@ -244,9 +244,67 @@ def test_case_transformer_constituent_and_whole_sentence() -> None:
     assert "ich sehe dem kleinen hund" not in by_case["Dat"]["adapted_sentence"].lower()
 
 
+def test_b1_learner_cognitive_prompting_scenarios() -> None:
+    def _prompt(text: str) -> dict:
+        r = client.post(
+            "/api/prompt",
+            json={"text": text, "cursor_pos": len(text), "mode": "german", "model": "qwen2.5-0.5b", "limit": 6},
+        )
+        assert r.status_code == 200
+        return r.json()
+
+    # 1. Lowercase adjective after determiner must NOT falsely flag the determiner as wrong!
+    for text, expected_adj in [
+        ("Ich habe einen neu", "neuen"),
+        ("Das ist ein neu", "neues"),
+        ("Ich helfe dem alt", "alten"),
+        ("Ich gehen mit dem neu", "neuen"),
+    ]:
+        d = _prompt(text)
+        assert d["prev_determiner_check"]["status"] == "valid", f"{text} falsely flagged: {d['prev_determiner_check']}"
+        assert d["suggestions"][0]["insert_text"] == expected_adj, f"{text} got {d['suggestions']}"
+
+    # 2. Plural Dativ ('mit den Kind' -> 'Kindern' VALID, not singular error!)
+    d_pl = _prompt("Ich spiele mit den Kind")
+    assert d_pl["prev_determiner_check"]["status"] == "valid"
+    assert d_pl["suggestions"][0]["insert_text"] == "Kindern"
+
+    # 3. ASCII umlaut typing on non-German keyboard ('fuer', 'Buech', 'moecht')
+    d_fuer = _prompt("Das Geschenk ist fuer ")
+    assert d_fuer["slot"]["expected_case"] == "Acc"
+    assert _prompt("Ich lese viele Buech")["suggestions"][0]["insert_text"] == "Bücher"
+    assert _prompt("Ich moecht")["suggestions"][0]["insert_text"] == "möchte"
+
+    # 4. Coordinating clause reset ('und ich sehe der Hu' -> flags 'der' invalid -> 'den Hund')
+    d_coord = _prompt("Ich habe ein Hund und ich sehe der Hu")
+    assert d_coord["prev_determiner_check"]["status"] == "invalid"
+    assert d_coord["suggestions"][0]["insert_text"] == "den Hund"
+
+    # 5. Nebensatz verb-final ('weil ich krank ' -> 'bin'; 'dass er das Buch gel' -> 'gelesen')
+    assert _prompt("Ich bleibe zu Hause, weil ich krank ")["suggestions"][0]["insert_text"] == "bin"
+    assert _prompt("Er sagt, dass er das Buch gel")["suggestions"][0]["insert_text"] == "gelesen"
+
+    # 6. Perfekt auxiliary matching (haben -> gegessen, sein -> gefahren/geflogen) & strict modal Infinitiv
+    assert _prompt("Ich habe gestern Pizza geg")["suggestions"][0]["insert_text"] == "gegessen"
+    d_sein = _prompt("Gestern bin ich nach Berlin gef")
+    sein_words = [x["insert_text"] for x in d_sein["suggestions"]]
+    assert "gefahren" in sein_words[:2] and "geführt" not in sein_words
+    d_mod = _prompt("Ich muss heute noch meine Hausaufgaben mac")
+    assert [x["insert_text"] for x in d_mod["suggestions"]] == ["machen"]
+
+    # 7. V2 adverb inversion ('Gestern habe ' -> 'ich') & comma clause connectors ('Ich lerne Deutsch, ' -> weil/aber)
+    assert _prompt("Gestern habe ")["suggestions"][0]["insert_text"] == "ich"
+    comma_words = [x["insert_text"] for x in _prompt("Ich lerne Deutsch, ")["suggestions"]]
+    assert "weil" in comma_words and "aber" in comma_words
+
+    # 8. Short 2-char lowercase B1 noun prefix ('Ich lese bu' -> 'das Buch' / 'ein Buch')
+    bu_words = [x["insert_text"] for x in _prompt("Ich lese bu")["suggestions"]]
+    assert "das Buch" in bu_words and "ein Buch" in bu_words
+
+
 def test_web_ui_served() -> None:
     r = client.get("/")
     assert r.status_code == 200
     assert "DeHilfe" in r.text
-    assert "EN → DE" in r.text
+    assert "EN → DE (Ctrl+E)" in r.text
     assert "KASUS SWITCHER" in r.text

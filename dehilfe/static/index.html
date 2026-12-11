@@ -33,6 +33,7 @@
         </select>
       </label>
 
+      <button id="enModeBtn" class="btn" type="button" title="Toggle English → German Lookup (Ctrl+E or Alt+E)">EN → DE (Ctrl+E)</button>
       <button id="caseMenuBtn" class="btn" type="button" title="Open Kasus Switcher (Alt+K or Alt+C)">Kasus Menu (Alt+K)</button>
       <button id="compareBtn" class="btn btn-accent" type="button">Compare CL Engines</button>
       <button id="articlesRefBtn" class="btn btn-ghost" type="button">Artikel Matrix</button>
@@ -48,10 +49,10 @@
           <strong id="modeLabel">DE Live Mode</strong>
         </div>
         <div class="shortcut-hints">
-          <span><kbd>Tab</kbd> EN→DE Lookup</span>
-          <span><kbd>Alt+K</kbd> Kasus Menu (Nom/Akk/Dat/Gen)</span>
-          <span><kbd>↑</kbd><kbd>↓</kbd> Select</span>
-          <span><kbd>Enter</kbd> Accept</span>
+          <span><kbd>Tab</kbd> Apply Top Suggestion</span>
+          <span><kbd>Ctrl+E</kbd> / <kbd>Alt+E</kbd> EN→DE Lookup</span>
+          <span><kbd>Alt+K</kbd> Kasus Menu</span>
+          <span><kbd>↑</kbd><kbd>↓</kbd> Browse</span>
           <span><kbd>Esc</kbd> Close</span>
         </div>
         <div class="latency-pills">
@@ -63,7 +64,7 @@
 
       <div class="slot-banner" id="slotBanner">
         <span class="slot-tag">Active Grammar Slot</span>
-        <span id="slotReasonText">Start typing in German, press Tab for English→German, or Alt+K to transform Kasus…</span>
+        <span id="slotReasonText">Start typing in German (Tab accepts top suggestion), Ctrl+E for English→German, or Alt+K for Kasus…</span>
         <span id="detCheckBadge" class="det-check-badge hidden"></span>
       </div>
 
@@ -73,7 +74,7 @@
         <textarea
           id="editor"
           spellcheck="false"
-          placeholder="Schreiben Sie hier auf Deutsch (z. B. »Ich kaufe Aut…« oder »Ich helfe dem kleinen …«) — [Tab] für Englisch→Deutsch, [Alt+K] für Kasus-Wechsel!"
+          placeholder="Schreiben Sie hier auf Deutsch (z. B. »Ich kaufe Aut…« oder »Ich helfe dem kleinen …«) — [Tab] übernimmt Vorschlag, [Ctrl+E] für Englisch→Deutsch, [Alt+K] für Kasus-Wechsel!"
         >Ich gebe dem kleinen Hund einen Knochen wegen des starken Regens.</textarea>
         <div id="caretMirror" class="caret-mirror" aria-hidden="true"></div>
 

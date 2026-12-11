@@ -30,6 +30,62 @@ DEFAULT_DB_PATH = REPO_ROOT / "data" / "lexicon.db"
 
 FTS_TOKEN_RE = re.compile(r"[a-zA-Z0-9äöüÄÖÜß]+")
 
+# Everyday A1-B1 German core vocabulary prioritized so rare literary multi-sense words never crowd out common learner words
+B1_CORE_LEMMAS = {
+    # Core nouns
+    "Auto", "Buch", "Hund", "Katze", "Haus", "Wohnung", "Zimmer", "Tisch", "Stuhl",
+    "Mann", "Frau", "Kind", "Freund", "Freundin", "Familie", "Mutter", "Vater", "Bruder", "Schwester",
+    "Lehrer", "Lehrerin", "Student", "Studentin", "Schüler", "Arzt", "Ärztin", "Chef", "Kollege", "Mensch", "Leute",
+    "Arbeit", "Beruf", "Schule", "Universität", "Kurs", "Sprache", "Deutsch", "Wort", "Satz", "Frage", "Antwort",
+    "Zeit", "Tag", "Woche", "Monat", "Jahr", "Stunde", "Minute", "Morgen", "Abend", "Nacht", "Wochenende",
+    "Stadt", "Land", "Straße", "Weg", "Platz", "Park", "Bahnhof", "Flughafen", "Supermarkt", "Geschäft", "Restaurant", "Kino",
+    "Bus", "Zug", "Fahrrad", "Flugzeug", "Ticket", "Reise", "Urlaub", "Hotel",
+    "Essen", "Wasser", "Kaffee", "Tee", "Brot", "Kuchen", "Apfel", "Küche", "Frühstück", "Mittagessen", "Abendessen",
+    "Geld", "Preis", "Problem", "Idee", "Plan", "Grund", "Hilfe", "Regen", "Sonne", "Wetter", "Hand", "Kopf", "Name",
+    "Brief", "Nachricht", "Handy", "Computer", "Film", "Musik", "Buch", "Zeitung", "Bild", "Foto", "Geschenk", "Kleidung",
+    # Core verbs
+    "sein", "haben", "werden", "können", "müssen", "wollen", "sollen", "dürfen", "mögen",
+    "machen", "gehen", "kommen", "fahren", "fliegen", "laufen", "bleiben", "stehen", "sitzen", "liegen",
+    "sehen", "hören", "sprechen", "sagen", "fragen", "antworten", "erzählen", "erklären", "verstehen", "wissen", "kennen", "glauben", "denken",
+    "essen", "trinken", "kochen", "kaufen", "verkaufen", "bezahlen", "kosten", "geben", "nehmen", "bringen", "holen", "bekommen", "finden", "suchen",
+    "lesen", "schreiben", "lernen", "studieren", "arbeiten", "helfen", "danken", "gefallen", "gehören", "passen", "folgen", "gratulieren",
+    "wohnen", "leben", "schlafen", "aufstehen", "anfangen", "beginnen", "enden", "spielen", "treffen", "besuchen", "einladen", "warten", "brauchen",
+    "öffnen", "schließen", "zeigen", "schicken", "tragen", "legen", "stellen", "setzen", "vergessen", "verlieren", "gewinnen", "versuchen",
+    # Core adjectives
+    "gut", "schlecht", "groß", "klein", "neu", "alt", "jung", "schön", "hässlich", "lang", "kurz",
+    "schnell", "langsam", "teuer", "billig", "günstig", "wichtig", "interessant", "langweilig", "einfach", "schwer", "leicht",
+    "krank", "gesund", "müde", "wach", "glücklich", "traurig", "zufrieden", "fertig", "bereit", "frei", "voll", "leer",
+    "warm", "kalt", "heiß", "kühl", "hell", "dunkel", "laut", "leise", "stark", "schwach", "reich", "arm", "nett", "freundlich", "klug",
+}
+
+
+def expand_umlaut_prefixes(prefix: str) -> list[str]:
+    """Expand ASCII umlaut/eszett digraphs (ae/oe/ue/ss -> ä/ö/ü/ß) for non-German keyboard learners."""
+    low = prefix.strip().lower()
+    if not low:
+        return []
+    variants = [low]
+    replacements = (("ae", "ä"), ("oe", "ö"), ("ue", "ü"), ("ss", "ß"))
+    for src, dst in replacements:
+        if src in low:
+            cur_len = len(variants)
+            for idx in range(cur_len):
+                cand = variants[idx].replace(src, dst)
+                if cand not in variants:
+                    variants.append(cand)
+    return variants[:8]
+
+
+def matches_german_prefix(word: str, prefix: str) -> bool:
+    """Return True if `word` starts with `prefix`, tolerating ASCII umlaut digraphs (ue->ü, oe->ö, ae->ä, ss->ß)."""
+    if not prefix:
+        return True
+    w_low = word.lower()
+    for v in expand_umlaut_prefixes(prefix):
+        if w_low.startswith(v):
+            return True
+    return False
+
 
 class LexiconService:
     """Thread-safe read-only query interface over data/lexicon.db + vendor/DEMorphy."""
@@ -327,6 +383,38 @@ class LexiconService:
 
         return lemma, pos
 
+    def query_adjective_candidates(self, prefix: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Query German adjective lemmas matching `prefix` (with ASCII umlaut expansion)."""
+        variants = expand_umlaut_prefixes(prefix)
+        if not variants:
+            return []
+        range_parts: list[str] = []
+        params: list[Any] = []
+        for v in variants:
+            range_parts.append("(lemma_lower >= ? AND lemma_lower < ?)")
+            params.extend([v, v[:-1] + chr(ord(v[-1]) + 1)])
+
+        sql = f"""
+            SELECT id AS lexeme_id, lemma, primary_gloss, sense_count
+            FROM lexemes
+            WHERE pos = 'adj' AND ({' OR '.join(range_parts)})
+            ORDER BY length(lemma) ASC, sense_count DESC
+            LIMIT ?
+        """
+        params.append(limit * 4)
+        with self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+        rows.sort(
+            key=lambda r: (
+                0 if r["lemma"] in B1_CORE_LEMMAS else 1,
+                0 if any(r["lemma"].lower() == v for v in variants) else 1,
+                len(r["lemma"]),
+                -int(r.get("sense_count") or 0),
+            )
+        )
+        return rows[:limit]
+
     def query_german_candidates(
         self,
         prefix: str = "",
@@ -335,16 +423,22 @@ class LexiconService:
         gender: str | None = None,
         number: str | None = None,
         verb_slot: str | None = None,
+        auxiliary_filter: str | None = None,
         limit: int = 24,
     ) -> list[dict[str, Any]]:
-        """Query candidate German surface forms satisfying grammatical constraints and optional prefix."""
-        pfx = prefix.strip().lower()
+        """Query candidate German surface forms satisfying grammatical constraints and optional prefix
+        (supports ASCII umlaut/ß digraphs and prioritizes everyday B1 vocabulary).
+        """
+        variants = expand_umlaut_prefixes(prefix)
         clauses: list[str] = []
         params: list[Any] = []
 
-        if pfx:
-            clauses.append("sf.form_lower >= ? AND sf.form_lower < ?")
-            params.extend([pfx, pfx[:-1] + chr(ord(pfx[-1]) + 1)])
+        if variants:
+            range_parts: list[str] = []
+            for v in variants:
+                range_parts.append("(sf.form_lower >= ? AND sf.form_lower < ?)")
+                params.extend([v, v[:-1] + chr(ord(v[-1]) + 1)])
+            clauses.append("(" + " OR ".join(range_parts) + ")")
         if pos_filter:
             clauses.append("sf.pos = ?")
             params.append(pos_filter)
@@ -360,18 +454,21 @@ class LexiconService:
         if verb_slot:
             clauses.append("sf.verb_slot = ?")
             params.append(verb_slot)
+        if auxiliary_filter in ("haben", "sein"):
+            clauses.append("(l.auxiliary IS NULL OR l.auxiliary LIKE ?)")
+            params.append(f"%{auxiliary_filter}%")
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        if pfx:
+        if variants:
             order_sql = "ORDER BY (length(sf.form) - MIN(sf.priority, 4)) ASC, sf.priority DESC, length(sf.form) ASC"
-            fetch_limit = limit * 8
+            fetch_limit = max(limit * 10, 120)
         else:
             order_sql = "ORDER BY sf.priority DESC, length(sf.form) ASC"
-            fetch_limit = limit * 4
+            fetch_limit = max(limit * 6, 80)
 
         sql = f"""
             SELECT sf.form, sf.pos, sf.gram_case, sf.gender, sf.number, sf.verb_slot,
-                   l.id AS lexeme_id, l.lemma, l.article, l.valency, l.primary_gloss, l.sense_count
+                   l.id AS lexeme_id, l.lemma, l.article, l.valency, l.auxiliary, l.primary_gloss, l.sense_count
             FROM surface_forms sf
             JOIN lexemes l ON l.id = sf.lexeme_id
             {where_sql}
@@ -380,20 +477,33 @@ class LexiconService:
         """
         params.append(fetch_limit)
 
+        raw_rows: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            raw_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+        # Prioritize everyday B1 core lemmas & shorter common forms before deduping
+        raw_rows.sort(
+            key=lambda r: (
+                0 if r["lemma"] in B1_CORE_LEMMAS else 1,
+                1 if r["pos"] == "propn" else 0,
+                len(r["form"]) - min(int(r.get("sense_count") or 1), 4),
+                -int(r.get("sense_count") or 1),
+            )
+        )
+
         out: list[dict[str, Any]] = []
         seen_forms: set[str] = set()
-        with self._connect() as conn:
-            for r in conn.execute(sql, params).fetchall():
-                f_str = r["form"]
-                if f_str in seen_forms:
-                    continue
-                seen_forms.add(f_str)
-                out.append(dict(r))
-                if len(out) >= limit:
-                    break
+        for r in raw_rows:
+            f_str = r["form"]
+            if f_str in seen_forms:
+                continue
+            seen_forms.add(f_str)
+            out.append(r)
+            if len(out) >= limit:
+                break
         return out
 
-    def get_full_paradigm(self, word_or_lemma: str) -> dict[str, Any]:
+    def get_full_paradigm(self, word_or_lemma: str, prefer_pos: str | None = None) -> dict[str, Any]:
         """Retrieve complete Deklination / Konjugation / Artikel / Preposition tables for inspection."""
         q = word_or_lemma.strip()
         if not q:
@@ -428,15 +538,21 @@ class LexiconService:
                 ],
             }
 
+        pos_pref = prefer_pos or ("noun" if q[0].isupper() else "")
+
         with self._connect() as conn:
             lex = conn.execute(
                 """
                 SELECT * FROM lexemes
                 WHERE lemma = ? OR lemma_lower = ?
-                ORDER BY CASE WHEN lemma = ? THEN 0 ELSE 1 END, sense_count DESC
+                ORDER BY
+                    CASE WHEN ? != '' AND pos = ? THEN 0 ELSE 1 END,
+                    CASE WHEN pos = 'propn' THEN 1 ELSE 0 END,
+                    CASE WHEN lemma = ? THEN 0 ELSE 1 END,
+                    sense_count DESC
                 LIMIT 1
                 """,
-                (q, q_low, q),
+                (q, q_low, pos_pref, pos_pref, q),
             ).fetchone()
 
             if not lex:

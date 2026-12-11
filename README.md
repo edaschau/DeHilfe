@@ -13,13 +13,13 @@
    - **`spacy_valency`**: `spaCy` (`de_core_news_lg` TIGER parser + Morphologizer) + Preposition/Contraction/Verb Valency disambiguator (~8 ms).
    - **`stanza_valency`**: Stanford `Stanza` Neural UD v2 pipeline (with Multi-Word Token contraction splitting like `im → in + dem`) + Valency disambiguator.
    - Live constituent & case highlighting (`Subjekt`, `Akkusativobjekt`, `Dativobjekt`, `Genitiv`, `Prädikat / Satzklammer`, `Präpositionalphrase`, `Adverbial`) + side-by-side comparison mode.
-4. **Neuro-Symbolic Live Word Prompting & `Tab` English→German Context Ranking**
-   - Symbolic German Clause & Slot Analyzer tracks **V2 finite verb agreement**, **Satzklammer (`Partizip II` / `Infinitiv`)**, **Preposition/Verb case governance**, and **Article–Adjective–Noun gender/case unification**.
+4. **Neuro-Symbolic Live Word Prompting & `Ctrl+E` English→German Context Ranking**
+   - Symbolic German Clause & Slot Analyzer tracks **V2 finite verb agreement** (including **adverb topicalization / subject-verb inversion** like `Heute gehe ich` / `Gestern habe ich`), **Nebensatz Verb-Endstellung** (`weil`/`dass`/`obwohl`), **Perfekt `haben` vs `sein` auxiliary matching**, **strict modal/zu Infinitiv Satzklammer**, **Wechselpräpositionen**, **plural Dativ (`mit den Kindern`)**, **ASCII umlaut digraphs** (`fuer`, `Buech`, `moecht`), and **Article–Adjective–Noun gender/case unification**.
    - Dual GPU-accelerated lightweight Language Models (`Qwen/Qwen2.5-0.5B` Causal LM vs `dbmdz/bert-base-german-cased` Bidirectional Masked LM) rank suggestions in real time (< 65 ms on RTX 3060).
    - **Live Noun–Article/Possessive Verification & Multi-Determiner Prompting**:
      - Typing a noun after an article/possessive (`Ich kaufe das Auto` vs `Ich kaufe der Auto` or `Ich helfe mein Hund`) immediately highlights the preceding determiner **green** inline if grammatically valid, or **red** with auto-inflected replacement options (`das Auto`, `mein Auto`, `ein Auto` / `meinem Hund`, `dem Hund`) if wrong.
-     - Typing a bare noun (`Aut` or `Tab` → `car`) automatically prompts context-ranked `das Auto`, `mein Auto`, `ein Auto`, `sein Auto` in the sentence's required case alongside the base `der / die / das` gender badge.
-   - Press **`Tab`** while writing to type an English meaning inline — DeHilfe retrieves matching German words + English explanations, **auto-inflects** them to fit the current sentence's case/tense/slot, and ranks them by context (`Enter` inserts).
+     - Typing a bare noun (`Aut`, `bu`, or `Ctrl+E` → `car`) automatically prompts context-ranked `das Auto`, `mein Auto`, `ein Auto`, `sein Auto` in the sentence's required case alongside the base `der / die / das` gender badge.
+   - **Ergonomic Keybindings**: Press **`Tab`** to apply the #1 (or selected) suggestion; **`Enter`** creates a normal newline unless you browsed with **`↑`/`↓`**; press **`Ctrl+E`** (or **`Alt+E`**) to toggle inline **English → German** lookup mode.
 5. **`Alt+K` / `Alt+C` Syntactic Constituent & Whole-Sentence Case Switcher (`Nominativ / Akkusativ / Dativ / Genitiv`)**
    - Press **`Alt+K`** (or **`Alt+C`**) anywhere in a sentence to open the **Kasus Switcher** dropdown:
      - Cycle across syntactic constituents (`←` / `→`), view exact 4-case constituent declensions + LM sentence-fit scores, or apply GPU **`Qwen/Qwen2.5-1.5B-Instruct`** + symbolically verified whole-sentence case adaptations (`Shift+Enter` or toggle **Whole Sentence**).

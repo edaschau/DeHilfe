@@ -10,6 +10,7 @@ const suggestHeader = document.getElementById("suggestHeader");
 const suggestList = document.getElementById("suggestList");
 
 const casePopup = document.getElementById("casePopup");
+const enModeBtn = document.getElementById("enModeBtn");
 const caseMenuBtn = document.getElementById("caseMenuBtn");
 const caseBaseInfo = document.getElementById("caseBaseInfo");
 const caseConstituentTabs = document.getElementById("caseConstituentTabs");
@@ -44,6 +45,7 @@ const compareContent = document.getElementById("compareContent");
 let englishMode = false;
 let currentSuggestions = [];
 let selectedIndex = 0;
+let userNavigatedSuggestions = false;
 let replaceRange = [0, 0];
 let savedCursorPos = 0;
 
@@ -195,7 +197,7 @@ function setModeUI(isEnglish) {
   const dot = modeIndicator.querySelector(".dot");
   if (isEnglish) {
     dot.className = "dot dot-en";
-    modeLabel.textContent = "EN → DE Lookup Mode (Tab)";
+    modeLabel.textContent = "EN → DE Lookup Mode (Ctrl+E)";
     enInputRow.classList.remove("hidden");
     savedCursorPos = editor.selectionStart;
     positionPopup(suggestPopup, savedCursorPos);
@@ -203,9 +205,10 @@ function setModeUI(isEnglish) {
     enQueryInput.value = "";
     enQueryInput.focus();
     suggestHeader.textContent =
-      "Type an English meaning — shows German Artikel/Pronomen + base der/die/das ranked in context";
+      "Type an English meaning — Tab or Enter applies top German suggestion ranked in context";
     suggestList.innerHTML = "";
     currentSuggestions = [];
+    userNavigatedSuggestions = false;
   } else {
     dot.className = "dot dot-de";
     modeLabel.textContent = "DE Live Mode";
@@ -223,6 +226,7 @@ function positionPopup(popupEl, pos) {
 function closePopup() {
   suggestPopup.classList.add("hidden");
   currentSuggestions = [];
+  userNavigatedSuggestions = false;
   if (englishMode) {
     setModeUI(false);
   }
@@ -232,6 +236,7 @@ function renderSuggestions(payload) {
   currentSuggestions = payload.suggestions || [];
   replaceRange = payload.replace_range || [editor.selectionStart, editor.selectionStart];
   selectedIndex = 0;
+  userNavigatedSuggestions = false;
 
   updateDetCheckBanner(payload.prev_determiner_check || null);
 
@@ -862,8 +867,21 @@ function isCaseHotkey(e) {
   return e.altKey && !e.ctrlKey && !e.metaKey && (e.code === "KeyK" || e.code === "KeyC");
 }
 
-// Global hotkey so Alt+K / Alt+C works even if focus is inside popup controls
+function isEnglishToggleHotkey(e) {
+  return (e.ctrlKey || e.altKey) && !e.metaKey && !e.shiftKey && e.code === "KeyE";
+}
+
+// Global hotkeys so Ctrl+E / Alt+E (English lookup) and Alt+K / Alt+C (Kasus menu) work everywhere
 window.addEventListener("keydown", (e) => {
+  if (isEnglishToggleHotkey(e)) {
+    e.preventDefault();
+    if (englishMode) {
+      closePopup();
+    } else {
+      setModeUI(true);
+    }
+    return;
+  }
   if (isCaseHotkey(e)) {
     e.preventDefault();
     if (caseMenuOpen) {
@@ -877,7 +895,7 @@ window.addEventListener("keydown", (e) => {
 
 // Event Listeners
 editor.addEventListener("keydown", (e) => {
-  if (isCaseHotkey(e)) {
+  if (isCaseHotkey(e) || isEnglishToggleHotkey(e)) {
     return; // handled by global listener
   }
 
@@ -929,27 +947,34 @@ editor.addEventListener("keydown", (e) => {
     }
   }
 
+  const popupVisible = !suggestPopup.classList.contains("hidden") && currentSuggestions.length > 0;
   if (e.key === "Tab") {
     e.preventDefault();
-    setModeUI(true);
+    if (popupVisible) {
+      // Tab applies the #1 (or currently highlighted) word suggestion!
+      acceptSuggestion(selectedIndex);
+    } else {
+      fetchPrompt();
+    }
     return;
   }
 
-  const popupVisible = !suggestPopup.classList.contains("hidden") && currentSuggestions.length > 0;
   if (popupVisible) {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       selectedIndex = (selectedIndex + 1) % currentSuggestions.length;
+      userNavigatedSuggestions = true;
       updateActiveSuggestionHighlight();
       return;
     }
     if (e.key === "ArrowUp") {
       e.preventDefault();
       selectedIndex = (selectedIndex - 1 + currentSuggestions.length) % currentSuggestions.length;
+      userNavigatedSuggestions = true;
       updateActiveSuggestionHighlight();
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && userNavigatedSuggestions) {
       e.preventDefault();
       acceptSuggestion(selectedIndex);
       return;
@@ -981,7 +1006,7 @@ editor.addEventListener("click", () => {
 });
 
 enQueryInput.addEventListener("keydown", (e) => {
-  if (e.key === "Tab" || e.key === "Escape") {
+  if (isEnglishToggleHotkey(e) || e.key === "Escape") {
     e.preventDefault();
     closePopup();
     return;
@@ -989,16 +1014,18 @@ enQueryInput.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" && currentSuggestions.length) {
     e.preventDefault();
     selectedIndex = (selectedIndex + 1) % currentSuggestions.length;
+    userNavigatedSuggestions = true;
     updateActiveSuggestionHighlight();
     return;
   }
   if (e.key === "ArrowUp" && currentSuggestions.length) {
     e.preventDefault();
     selectedIndex = (selectedIndex - 1 + currentSuggestions.length) % currentSuggestions.length;
+    userNavigatedSuggestions = true;
     updateActiveSuggestionHighlight();
     return;
   }
-  if (e.key === "Enter") {
+  if (e.key === "Tab" || e.key === "Enter") {
     e.preventDefault();
     if (currentSuggestions.length) {
       acceptSuggestion(selectedIndex);
@@ -1042,6 +1069,11 @@ scopeSentenceBtn.addEventListener("mousedown", (e) => {
   e.preventDefault();
   setCaseScopeUI("sentence");
   editor.focus();
+});
+
+enModeBtn.addEventListener("click", () => {
+  if (englishMode) closePopup();
+  else setModeUI(true);
 });
 
 caseMenuBtn.addEventListener("click", () => {

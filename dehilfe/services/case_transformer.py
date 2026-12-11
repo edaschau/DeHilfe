@@ -99,35 +99,52 @@ class InstructSentenceRewriter:
             if self._model is not None:
                 return
             HF_HUB_CACHE.mkdir(parents=True, exist_ok=True)
+            # Check free GPU VRAM before placing 1.5B (~3.1 GB FP16) on CUDA so we never starve live typing rankers
+            target_device = self.device
+            target_dtype = self.dtype
+            if target_device == "cuda":
+                try:
+                    free_bytes, _total_bytes = torch.cuda.mem_get_info()
+                    if free_bytes < int(3.4 * 1024**3):
+                        target_device = "cpu"
+                        target_dtype = torch.float32
+                except Exception:
+                    pass
+
+            def _load_pair(local_only: bool):
+                t = AutoTokenizer.from_pretrained(
+                    self.hf_id,
+                    cache_dir=str(HF_HUB_CACHE),
+                    local_files_only=local_only,
+                    padding_side="left",
+                )
+                m = AutoModelForCausalLM.from_pretrained(
+                    self.hf_id,
+                    cache_dir=str(HF_HUB_CACHE),
+                    local_files_only=local_only,
+                    dtype=target_dtype,
+                    low_cpu_mem_usage=True,
+                )
+                return t, m
+
             try:
-                tok = AutoTokenizer.from_pretrained(
-                    self.hf_id,
-                    cache_dir=str(HF_HUB_CACHE),
-                    local_files_only=True,
-                    padding_side="left",
-                )
-                mdl = AutoModelForCausalLM.from_pretrained(
-                    self.hf_id,
-                    cache_dir=str(HF_HUB_CACHE),
-                    local_files_only=True,
-                    dtype=self.dtype,
-                    low_cpu_mem_usage=True,
-                ).to(self.device)
+                tok, mdl = _load_pair(local_only=True)
             except Exception:
-                tok = AutoTokenizer.from_pretrained(
-                    self.hf_id,
-                    cache_dir=str(HF_HUB_CACHE),
-                    padding_side="left",
-                )
-                mdl = AutoModelForCausalLM.from_pretrained(
-                    self.hf_id,
-                    cache_dir=str(HF_HUB_CACHE),
-                    dtype=self.dtype,
-                    low_cpu_mem_usage=True,
-                ).to(self.device)
+                tok, mdl = _load_pair(local_only=False)
+
+            try:
+                mdl = mdl.to(target_device)
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                target_device = "cpu"
+                target_dtype = torch.float32
+                mdl = mdl.to(dtype=torch.float32, device="cpu")
+
             if tok.pad_token is None:
                 tok.pad_token = tok.eos_token
             mdl.eval()
+            self.device = target_device
+            self.dtype = target_dtype
             self._tokenizer = tok
             self._model = mdl
 
