@@ -105,37 +105,42 @@ class LexiconService:
         if not tokens:
             return []
 
-        fts_expr = " AND ".join(f'"{t}"*' for t in tokens)
+        fts_exact_expr = " AND ".join(f'"{t}"' for t in tokens)
+        fts_prefix_expr = " AND ".join(f'"{t}"*' for t in tokens)
         results: dict[int, dict[str, Any]] = {}
 
         with self._connect() as conn:
-            # 1. Exact / prefix match on extracted English headwords (highest precision)
+            # 1. Exact / comma-list match on extracted English headwords (highest precision)
             exact_rows = conn.execute(
                 """
                 SELECT l.id, l.lemma, l.pos, l.gender, l.article, l.valency, l.auxiliary,
                        l.separable, l.sense_count, l.primary_gloss,
-                       s.headword_en, s.gloss_en, s.grammar_note
+                       s.sense_idx, s.headword_en, s.gloss_en, s.grammar_note
                 FROM senses s
                 JOIN lexemes l ON l.id = s.lexeme_id
                 WHERE lower(s.headword_en) = ?
                    OR lower(s.headword_en) LIKE ?
                    OR lower(s.headword_en) LIKE ?
+                   OR lower(s.headword_en) LIKE ?
                 ORDER BY
                     CASE
                         WHEN lower(s.headword_en) = ? THEN 0
-                        WHEN lower(s.headword_en) LIKE ? THEN 1
+                        WHEN lower(s.headword_en) LIKE ? OR lower(s.headword_en) LIKE ? THEN 1
                         ELSE 2
                     END,
-                    l.sense_count DESC,
-                    length(l.lemma) ASC
+                    s.sense_idx ASC,
+                    length(l.lemma) ASC,
+                    l.sense_count DESC
                 LIMIT ?
                 """,
-                (q, f"{q}, %", f"%, {q}%", q, f"{q}, %", limit * 3),
+                (q, f"{q}, %", f"%, {q}", f"%, {q}, %", q, f"{q}, %", f"%, {q}", limit * 3),
             ).fetchall()
 
             for r in exact_rows:
                 lid = int(r["id"])
                 if lid not in results:
+                    hw_items = [x.strip() for x in r["headword_en"].lower().split(",")]
+                    tier = 0 if (hw_items and hw_items[0] == q) else (1 if q in hw_items else 2)
                     results[lid] = {
                         "lexeme_id": lid,
                         "lemma": r["lemma"],
@@ -146,15 +151,16 @@ class LexiconService:
                         "auxiliary": r["auxiliary"],
                         "separable": bool(r["separable"]),
                         "sense_count": int(r["sense_count"]),
+                        "sense_idx": int(r["sense_idx"]),
                         "headword_en": r["headword_en"],
                         "gloss_en": r["gloss_en"],
                         "primary_gloss": r["primary_gloss"],
                         "grammar_note": r["grammar_note"],
-                        "lexical_match_tier": 0 if r["headword_en"].lower() == q else 1,
+                        "lexical_match_tier": tier,
                     }
 
-            # 2. FTS5 search across headword_en + gloss_en for inflected English queries & multi-word meanings
-            if len(results) < limit * 2:
+            # 2a. Exact-token FTS5 match (prevents 'car' from matching 'carry' or 'cards')
+            if len(results) < limit:
                 fts_rows = conn.execute(
                     """
                     SELECT l.id, l.lemma, l.pos, l.gender, l.article, l.valency, l.auxiliary,
@@ -166,7 +172,7 @@ class LexiconService:
                     ORDER BY rank_score ASC, l.sense_count DESC
                     LIMIT ?
                     """,
-                    (fts_expr, limit * 3),
+                    (fts_exact_expr, limit * 2),
                 ).fetchall()
                 for r in fts_rows:
                     lid = int(r["id"])
@@ -186,6 +192,41 @@ class LexiconService:
                             "primary_gloss": r["primary_gloss"],
                             "grammar_note": None,
                             "lexical_match_tier": 2,
+                        }
+
+            # 2b. Prefix-wildcard FTS5 fallback only when typing an incomplete English prefix (< 4 exact hits)
+            if len(results) < 4:
+                fts_pref_rows = conn.execute(
+                    """
+                    SELECT l.id, l.lemma, l.pos, l.gender, l.article, l.valency, l.auxiliary,
+                           l.separable, l.sense_count, l.primary_gloss,
+                           f.headword_en, f.gloss_en, bm25(senses_fts, 5.0, 1.5, 0.5) AS rank_score
+                    FROM senses_fts f
+                    JOIN lexemes l ON l.id = f.lexeme_id
+                    WHERE senses_fts MATCH ?
+                    ORDER BY rank_score ASC, length(f.headword_en) ASC, l.sense_count DESC
+                    LIMIT ?
+                    """,
+                    (fts_prefix_expr, limit * 2),
+                ).fetchall()
+                for r in fts_pref_rows:
+                    lid = int(r["id"])
+                    if lid not in results:
+                        results[lid] = {
+                            "lexeme_id": lid,
+                            "lemma": r["lemma"],
+                            "pos": r["pos"],
+                            "gender": r["gender"],
+                            "article": r["article"],
+                            "valency": r["valency"],
+                            "auxiliary": r["auxiliary"],
+                            "separable": bool(r["separable"]),
+                            "sense_count": int(r["sense_count"]),
+                            "headword_en": r["headword_en"],
+                            "gloss_en": r["gloss_en"],
+                            "primary_gloss": r["primary_gloss"],
+                            "grammar_note": None,
+                            "lexical_match_tier": 3,
                         }
 
             # Enrich all matched lexemes with all English senses + target inflection helpers
@@ -209,8 +250,9 @@ class LexiconService:
         items.sort(
             key=lambda x: (
                 x["lexical_match_tier"],
-                -x["sense_count"],
+                x.get("sense_idx", 2),
                 len(x["lemma"]),
+                -x["sense_count"],
             )
         )
         return items[:limit]
@@ -320,16 +362,23 @@ class LexiconService:
             params.append(verb_slot)
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        if pfx:
+            order_sql = "ORDER BY (length(sf.form) - MIN(sf.priority, 4)) ASC, sf.priority DESC, length(sf.form) ASC"
+            fetch_limit = limit * 8
+        else:
+            order_sql = "ORDER BY sf.priority DESC, length(sf.form) ASC"
+            fetch_limit = limit * 4
+
         sql = f"""
             SELECT sf.form, sf.pos, sf.gram_case, sf.gender, sf.number, sf.verb_slot,
                    l.id AS lexeme_id, l.lemma, l.article, l.valency, l.primary_gloss, l.sense_count
             FROM surface_forms sf
             JOIN lexemes l ON l.id = sf.lexeme_id
             {where_sql}
-            ORDER BY sf.priority DESC, length(sf.form) ASC
+            {order_sql}
             LIMIT ?
         """
-        params.append(limit * 2)
+        params.append(fetch_limit)
 
         out: list[dict[str, Any]] = []
         seen_forms: set[str] = set()

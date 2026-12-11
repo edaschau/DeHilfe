@@ -72,7 +72,7 @@ def ensure_hf_models(repo_root: Path, hf_models: list[dict], cache_dir: Path) ->
         if marker.is_file():
             print(f"[external-sync] HuggingFace model '{model_id}' already cached.")
             continue
-        if role == "causal_lm_ranker":
+        if role in ("causal_lm_ranker", "instruct_case_rewriter"):
             loader = "AutoModelForCausalLM"
         else:
             loader = "AutoModelForMaskedLM"

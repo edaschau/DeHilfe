@@ -211,6 +211,7 @@ kbd {
 
 .slot-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   background: rgba(59, 130, 246, 0.1);
@@ -218,6 +219,26 @@ kbd {
   border-radius: 8px;
   padding: 7px 12px;
   font-size: 0.82rem;
+}
+
+.det-check-badge {
+  margin-left: auto;
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 99px;
+}
+
+.det-check-valid {
+  background: rgba(16, 185, 129, 0.22);
+  border: 1px solid rgba(16, 185, 129, 0.75);
+  color: #6ee7b7;
+}
+
+.det-check-invalid {
+  background: rgba(239, 68, 68, 0.22);
+  border: 1px solid rgba(239, 68, 68, 0.75);
+  color: #fca5a5;
 }
 
 .slot-tag {
@@ -239,6 +260,7 @@ kbd {
 }
 
 #editor,
+.editor-backdrop,
 .caret-mirror {
   width: 100%;
   min-height: 190px;
@@ -251,10 +273,44 @@ kbd {
   word-wrap: break-word;
 }
 
+.editor-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  color: transparent;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.hl-det-valid {
+  background: rgba(16, 185, 129, 0.34);
+  border-bottom: 2px solid #10b981;
+  border-radius: 3px;
+}
+
+.hl-det-invalid {
+  background: rgba(239, 68, 68, 0.34);
+  text-decoration: underline wavy #ef4444;
+  border-radius: 3px;
+}
+
+.hl-lt-error {
+  text-decoration: underline wavy #f59e0b;
+}
+
+.hl-active-constituent {
+  background: rgba(168, 85, 247, 0.28);
+  outline: 1px dashed #a855f7;
+  border-radius: 3px;
+}
+
 #editor {
+  position: relative;
+  z-index: 2;
   display: block;
   background: transparent;
   color: var(--text);
+  caret-color: #fff;
   border: none;
   outline: none;
   resize: vertical;
@@ -267,6 +323,150 @@ kbd {
   visibility: hidden;
   pointer-events: none;
   overflow: hidden;
+}
+
+/* Alt+K / Alt+C Case Switcher Popup */
+.case-popup {
+  position: absolute;
+  z-index: 45;
+  width: min(640px, calc(100% - 20px));
+  background: #131923;
+  border: 1px solid #a855f7;
+  border-radius: 9px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.case-popup-top {
+  padding: 8px 10px;
+  background: #1b2232;
+  border-bottom: 1px solid var(--border);
+}
+
+.case-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.case-chip {
+  background: var(--purple);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.case-base-info {
+  font-size: 0.78rem;
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.case-scope-toggle {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+.scope-btn {
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.scope-btn.active {
+  background: var(--purple);
+  border-color: var(--purple);
+  color: #fff;
+  font-weight: 700;
+}
+
+.case-constituent-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.const-tab {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 0.73rem;
+  cursor: pointer;
+}
+
+.const-tab.active {
+  border-color: var(--purple);
+  color: #fff;
+  background: rgba(168, 85, 247, 0.22);
+}
+
+.case-options-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.case-opt-item {
+  padding: 8px 11px;
+  border-bottom: 1px solid rgba(46, 59, 78, 0.5);
+  cursor: pointer;
+}
+
+.case-opt-item.active,
+.case-opt-item:hover {
+  background: rgba(168, 85, 247, 0.2);
+}
+
+.case-opt-main {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.case-opt-phrase {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: #fff;
+}
+
+.case-opt-sent {
+  margin-top: 3px;
+  font-size: 0.78rem;
+  color: #93c5fd;
+}
+
+.case-popup-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 6px 10px;
+  background: #151c28;
+  font-size: 0.71rem;
+  color: var(--muted);
+}
+
+.base-gender-pill {
+  background: rgba(59, 130, 246, 0.2);
+  border: 1px solid rgba(59, 130, 246, 0.5);
+  color: #93c5fd;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 0.69rem;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 /* VS Code-style Floating Suggestion Widget */

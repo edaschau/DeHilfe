@@ -17,6 +17,7 @@ DeHilfe separates its application source code from external linguistic datasets 
 
 4. **Language Models & NLP Engines (Downloaded to gitignored `.cache/`)**
    - `Qwen/Qwen2.5-0.5B`: **Apache-2.0 License**
+   - `Qwen/Qwen2.5-1.5B-Instruct`: **Apache-2.0 License**
    - `dbmdz/bert-base-german-cased`: **MIT License**
    - `spaCy` (`de_core_news_lg`): **MIT / CC BY-SA 4.0**
    - `Stanza`: **Apache-2.0 License**

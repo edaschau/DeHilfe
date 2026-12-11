@@ -63,4 +63,4 @@ All bundled code and datasets must permit **commercial use**:
   - **DEMorphy** (`vendor/DEMorphy`): **MIT License** (commercial-permissive).
   - **Kaikki / Wiktionary German–English Extraction** (`data/lexicon.db`): **CC-BY-SA 4.0** (explicitly allows commercial use; ShareAlike applies strictly to adaptations of the dictionary database file itself with attribution in `data/ATTRIBUTION.md`, keeping all DeHilfe Python/UI code independent).
   - **Deterministic Declension/Valency Tables** (`dehilfe/services/paradigms.py`): Original MIT-compatible code & linguistic rules.
-  - **Models**: `Qwen/Qwen2.5-0.5B` (**Apache-2.0**), `dbmdz/bert-base-german-cased` (**MIT**), `spaCy` (**MIT**), `Stanza` (**Apache-2.0**), `LanguageTool` (**LGPL-2.1**, invoked out-of-process over HTTP).
+  - **Models**: `Qwen/Qwen2.5-0.5B` (**Apache-2.0**), `Qwen/Qwen2.5-1.5B-Instruct` (**Apache-2.0**), `dbmdz/bert-base-german-cased` (**MIT**), `spaCy` (**MIT**), `Stanza` (**Apache-2.0**), `LanguageTool` (**LGPL-2.1**, invoked out-of-process over HTTP).

@@ -152,8 +152,101 @@ def test_neuro_symbolic_prompting_both_models_and_tab_english_mode() -> None:
         assert "gelesen" in forms[:3], f"{model_name} did not inflect lesen -> gelesen: {forms}"
 
 
+def test_noun_typing_article_verification_and_multi_determiner_prompting() -> None:
+    # 1. Typing 'Aut' at sentence start prompts 'Das Auto' & 'Mein Auto' + base 'das Auto'
+    r_start = client.post(
+        "/api/prompt",
+        json={"text": "Aut", "cursor_pos": 3, "mode": "german", "model": "qwen2.5-0.5b", "limit": 8},
+    )
+    assert r_start.status_code == 200
+    s_start = r_start.json()["suggestions"]
+    start_words = [x["insert_text"] for x in s_start]
+    assert "Das Auto" in start_words and "Mein Auto" in start_words
+    auto_entry = next(x for x in s_start if x["insert_text"] == "Das Auto")
+    assert auto_entry["base_article"] == "das Auto"
+
+    # 2. Typing bare 'Aut' in Akkusativ ('Ich kaufe Aut') vs Dativ ('Ich fahre mit Aut')
+    r_acc = client.post(
+        "/api/prompt",
+        json={"text": "Ich kaufe Aut", "cursor_pos": len("Ich kaufe Aut"), "mode": "german", "limit": 8},
+    ).json()
+    acc_words = [x["insert_text"] for x in r_acc["suggestions"]]
+    assert "das Auto" in acc_words and "mein Auto" in acc_words
+
+    r_dat = client.post(
+        "/api/prompt",
+        json={"text": "Ich fahre mit Aut", "cursor_pos": len("Ich fahre mit Aut"), "mode": "german", "limit": 8},
+    ).json()
+    dat_words = [x["insert_text"] for x in r_dat["suggestions"]]
+    assert "dem Auto" in dat_words and "meinem Auto" in dat_words
+
+    # 3. Valid preceding article ('Ich kaufe das Aut') -> status 'valid' (green)
+    r_valid = client.post(
+        "/api/prompt",
+        json={"text": "Ich kaufe das Aut", "cursor_pos": len("Ich kaufe das Aut"), "mode": "german", "limit": 6},
+    ).json()
+    assert r_valid["prev_determiner_check"]["status"] == "valid"
+    assert r_valid["prev_determiner_check"]["span"] == [10, 13]
+
+    # 4. Wrong preceding article/possessive ('Ich kaufe der Aut' / 'Ich helfe mein Hun') -> status 'invalid' + replacement range covering det+noun
+    r_inv = client.post(
+        "/api/prompt",
+        json={"text": "Ich kaufe der Aut", "cursor_pos": len("Ich kaufe der Aut"), "mode": "german", "limit": 6},
+    ).json()
+    assert r_inv["prev_determiner_check"]["status"] == "invalid"
+    inv_sug = r_inv["suggestions"]
+    assert any(x["insert_text"] == "das Auto" and x["replace_range"] == [10, 17] for x in inv_sug)
+    assert any(x["insert_text"] == "mein Auto" and x["replace_range"] == [10, 17] for x in inv_sug)
+
+    # 5. Tab EN->DE for 'car' also prompts contextual 'das Auto' / 'dem Auto' + base 'das Auto' and fixes wrong preceding article
+    r_en_dat = client.post(
+        "/api/prompt",
+        json={"text": "Ich fahre mit ", "cursor_pos": len("Ich fahre mit "), "mode": "english", "english_query": "car", "limit": 8},
+    ).json()
+    en_dat_words = [x["insert_text"] for x in r_en_dat["suggestions"]]
+    assert "dem Auto" in en_dat_words and "meinem Auto" in en_dat_words
+    assert next(x for x in r_en_dat["suggestions"] if x["insert_text"] == "dem Auto")["base_article"] == "das Auto"
+
+    r_en_fix = client.post(
+        "/api/prompt",
+        json={"text": "Ich kaufe der ", "cursor_pos": len("Ich kaufe der "), "mode": "english", "english_query": "car", "limit": 6},
+    ).json()
+    assert r_en_fix["prev_determiner_check"]["status"] == "invalid"
+    assert any(x["insert_text"] == "das Auto" and x["replace_range"] == [10, 14] for x in r_en_fix["suggestions"])
+
+
+def test_case_transformer_constituent_and_whole_sentence() -> None:
+    sentence = "Ich sehe den kleinen Hund im Park."
+    res = client.post(
+        "/api/transform_case",
+        json={
+            "text": sentence,
+            "cursor_pos": 14,  # inside 'den kleinen Hund'
+            "include_sentence_rewrites": True,
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["found"] is True
+    assert data["active_constituent"]["base_form"] == "der Hund"
+
+    by_case = {c["case"]: c for c in data["cases"]}
+    assert by_case["Nom"]["constituent_form"] == "der kleine Hund"
+    assert by_case["Acc"]["constituent_form"] == "den kleinen Hund"
+    assert by_case["Dat"]["constituent_form"] == "dem kleinen Hund"
+    assert by_case["Gen"]["constituent_form"] == "des kleinen Hundes"
+    assert by_case["Acc"]["is_optimal_for_sentence"] is True
+
+    # Verify whole-sentence adaptations include the target case form and do not keep ungrammatical *'Ich sehe dem kleinen Hund'
+    for c_key, c_obj in by_case.items():
+        sent_out = c_obj["adapted_sentence"]
+        assert sent_out and c_obj["constituent_form"].lower() in sent_out.lower()
+    assert "ich sehe dem kleinen hund" not in by_case["Dat"]["adapted_sentence"].lower()
+
+
 def test_web_ui_served() -> None:
     r = client.get("/")
     assert r.status_code == 200
     assert "DeHilfe" in r.text
     assert "EN → DE" in r.text
+    assert "KASUS SWITCHER" in r.text

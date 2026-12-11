@@ -18,14 +18,19 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from dehilfe.services.case_transformer import CaseTransformerService
 from dehilfe.services.grammar_checker import GrammarCheckerService
 from dehilfe.services.lexicon import LexiconService
 from dehilfe.services.paradigms import (
     ARTICLE_TABLES,
     CASE_LABELS_DE,
+    COPULA_VERBS,
     DATIVE_VERBS,
+    DITRANSITIVE_VERBS,
+    GENDER_ARTICLES,
     GENITIVE_VERBS,
     PREPOSITION_VALENCY,
+    identify_determiner_family,
     inflect_adjective,
 )
 from dehilfe.services.prompter import DETERMINER_LOOKUP, NeuroSymbolicPrompter
@@ -49,6 +54,15 @@ class PromptRequest(BaseModel):
     limit: int = Field(default=8, ge=1, le=20)
 
 
+class TransformCaseRequest(BaseModel):
+    text: str = Field(default="")
+    cursor_pos: int = Field(default=0)
+    constituent_index: int | None = Field(default=None)
+    include_sentence_rewrites: bool = Field(default=False)
+    model: str = Field(default="qwen2.5-0.5b")
+    syntax_engine: str = Field(default="spacy_valency")
+
+
 class CompareRequest(BaseModel):
     text: str = Field(default="")
     cursor_pos: int | None = Field(default=None)
@@ -62,6 +76,7 @@ class AppState:
         self.grammar = GrammarCheckerService()
         self.syntax = DualSyntaxService()
         self.prompter = NeuroSymbolicPrompter(self.lexicon)
+        self.case_transformer = CaseTransformerService(self.lexicon, self.syntax, self.prompter)
 
 
 state: AppState | None = None
@@ -107,132 +122,273 @@ def health() -> dict[str, Any]:
     }
 
 
-def _check_valency_case_errors(text: str, tokens: list[dict[str, Any]], lexicon: LexiconService) -> list[dict[str, Any]]:
-    """Detect verb-valency and preposition case-agreement errors missed by standalone LanguageTool."""
+def _verify_all_determiner_agreements(
+    text: str,
+    tokens: list[dict[str, Any]],
+    lexicon: LexiconService,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify every [Article/Possessive] + (Adj*) + [Noun] across the text.
+
+    Returns:
+      - determiner_checks: green ('valid') and red ('invalid') spans for live in-editor highlighting
+      - valency_issues: LanguageTool-shaped error diagnostics with quick-fix replacements for invalid spans
+    """
+    det_checks: list[dict[str, Any]] = []
     extra_issues: list[dict[str, Any]] = []
     if not tokens:
-        return extra_issues
+        return det_checks, extra_issues
 
-    # Deduplicate MWT tokens to surface tokens
     surf_tokens: list[dict[str, Any]] = []
     seen_spans: set[tuple[int, int]] = set()
     for t in tokens:
         sp = (t["start"], t["end"])
-        if sp in seen_spans:
-            continue
-        seen_spans.add(sp)
-        surf_tokens.append(t)
+        if sp not in seen_spans:
+            seen_spans.add(sp)
+            surf_tokens.append(t)
 
-    # Scan for Verb/Preposition governing strict case followed immediately by incompatible Article + (Adj) + Noun
-    for i, tok in enumerate(surf_tokens):
-        req_case: str | None = None
-        governor_desc = ""
-        tl = tok["text"].lower()
-        lem = (tok.get("lemma") or tl).lower()
+    # Track clause verb & subject state across sentences/clauses
+    clause_verb_lemma: str | None = None
+    clause_has_subject = False
+    clause_has_dative_np = False
 
-        if tok["pos"] == "verb" and lem in DATIVE_VERBS:
-            req_case = "Dat"
-            governor_desc = f"Das Verb »{lem}« erfordert den Dativ"
-        elif tok["pos"] == "verb" and lem in GENITIVE_VERBS:
-            req_case = "Gen"
-            governor_desc = f"Das Verb »{lem}« erfordert den Genitiv"
-        elif tok["pos"] == "preposition" and tl in PREPOSITION_VALENCY:
-            gov_c, _ = PREPOSITION_VALENCY[tl]
-            if "|" not in gov_c:
-                req_case = gov_c
-                governor_desc = f"Die Präposition »{tok['text']}« erfordert den {CASE_LABELS_DE[req_case]}"
-
-        if not req_case or i + 2 >= len(surf_tokens):
+    i = 0
+    while i < len(surf_tokens):
+        tok = surf_tokens[i]
+        if tok["text"] in (".", "!", "?", ";") or tok["text"] == ",":
+            clause_verb_lemma = None
+            clause_has_subject = False
+            clause_has_dative_np = False
+            i += 1
             continue
 
-        det_tok = surf_tokens[i + 1]
-        det_low = det_tok["text"].lower()
+        if tok["pos"] == "verb" and tok.get("verb_form") != "Part":
+            v_lem = (tok.get("lemma") or tok["text"]).lower()
+            if v_lem not in ("haben", "sein", "werden") or clause_verb_lemma is None:
+                clause_verb_lemma = v_lem
+            i += 1
+            continue
+
+        if tok["pos"] == "pronoun" and tok.get("constituent") == "subject":
+            clause_has_subject = True
+            i += 1
+            continue
+        if tok["pos"] == "pronoun" and tok.get("gram_case") == "Dat":
+            clause_has_dative_np = True
+            i += 1
+            continue
+
+        det_low = tok["text"].lower()
         if det_low not in DETERMINER_LOOKUP:
+            i += 1
             continue
 
-        # Locate the NP head noun (i+2 or i+3 if an adjective intervenes)
-        adj_tok: dict[str, Any] | None = None
-        noun_tok: dict[str, Any] | None = None
-        if surf_tokens[i + 2]["pos"] == "noun":
-            noun_tok = surf_tokens[i + 2]
-        elif i + 3 < len(surf_tokens) and surf_tokens[i + 2]["pos"] == "adjective" and surf_tokens[i + 3]["pos"] == "noun":
-            adj_tok = surf_tokens[i + 2]
-            noun_tok = surf_tokens[i + 3]
+        # Collect optional intervening adjective(s) + head noun
+        adj_toks: list[dict[str, Any]] = []
+        j = i + 1
+        while j < len(surf_tokens) and surf_tokens[j]["pos"] == "adjective":
+            adj_toks.append(surf_tokens[j])
+            j += 1
 
-        if not noun_tok:
+        if j >= len(surf_tokens) or surf_tokens[j]["pos"] != "noun":
+            i += 1
             continue
 
+        noun_tok = surf_tokens[j]
         paradigm = lexicon.get_full_paradigm(noun_tok["text"])
         np_info = paradigm.get("noun_paradigm")
+        lex_info = paradigm.get("lexeme") or {}
         if not np_info:
+            i = j + 1
             continue
 
         gender = np_info["gender"]
-        is_plur = noun_tok.get("number") == "Plur" and noun_tok["text"] == np_info.get("nom_pl")
+        lemma = lex_info.get("lemma") or np_info["nom_sg"]
+        base_label = f"{GENDER_ARTICLES.get(gender, 'der')} {lemma}"
+        is_plur = (
+            noun_tok.get("number") == "Plur"
+            and np_info.get("nom_pl") not in (None, "—")
+            and noun_tok["text"] in (np_info.get("nom_pl"), np_info.get("dat_pl"))
+        )
         g_key = "Plur" if is_plur else gender
 
-        det_readings = DETERMINER_LOOKUP[det_low]
-        # Check if the written determiner is actually valid for (req_case, g_key)!
-        if any(r[0] == req_case and r[1] == g_key for r in det_readings):
-            continue
+        # Determine syntactically allowed case(s) for this NP!
+        prev_tok = surf_tokens[i - 1] if i > 0 else None
+        allowed_cases: list[str] = []
+        governor_desc = ""
 
-        det_kind = det_readings[0][2]
-        table_key = "definite" if det_kind == "definite" else "indefinite"
-        correct_det = ARTICLE_TABLES[table_key][req_case][g_key]
-        if correct_det == "—":
-            correct_det = ARTICLE_TABLES["definite"][req_case][g_key]
-        if det_tok["text"][0].isupper():
-            correct_det = correct_det.capitalize()
+        if prev_tok and prev_tok["pos"] == "preposition" and prev_tok["text"].lower() in PREPOSITION_VALENCY:
+            gov_c, _ = PREPOSITION_VALENCY[prev_tok["text"].lower()]
+            allowed_cases = gov_c.split("|")
+            governor_desc = f"Die Präposition »{prev_tok['text']}« erfordert {'/'.join(CASE_LABELS_DE[c] for c in allowed_cases)}"
+        elif prev_tok and prev_tok["pos"] == "noun":
+            # Post-nominal Genitiv attribute (e.g. 'das Auto meines Vaters') — also allow Dat/Acc if ditransitive object pair
+            if noun_tok.get("dep_label") in ("ag", "nmod") or noun_tok.get("gram_case") == "Gen":
+                allowed_cases = ["Gen"]
+                governor_desc = "Genitivattribut nach Nomen"
+            else:
+                allowed_cases = ["Acc", "Gen"]
+                governor_desc = "Objekt / Genitivattribut"
+        elif not clause_has_subject and clause_verb_lemma is None:
+            allowed_cases = ["Nom"]
+            clause_has_subject = True
+            governor_desc = "Subjekt im Nominativ"
+        elif clause_verb_lemma in COPULA_VERBS:
+            allowed_cases = ["Nom"]
+            governor_desc = f"Kopulaverb »{clause_verb_lemma}« erfordert den Nominativ"
+        elif clause_verb_lemma in DATIVE_VERBS:
+            allowed_cases = ["Dat"]
+            governor_desc = f"Das Verb »{clause_verb_lemma}« erfordert den Dativ"
+        elif clause_verb_lemma in GENITIVE_VERBS:
+            allowed_cases = ["Gen"]
+            governor_desc = f"Das Verb »{clause_verb_lemma}« erfordert den Genitiv"
+        elif clause_verb_lemma in DITRANSITIVE_VERBS:
+            if not clause_has_dative_np:
+                allowed_cases = ["Dat", "Acc"]
+                governor_desc = f"Verb »{clause_verb_lemma}« erwartet Dativ- oder Akkusativobjekt"
+            else:
+                allowed_cases = ["Acc"]
+                governor_desc = f"Direktes Objekt von »{clause_verb_lemma}« erfordert den Akkusativ"
+        elif clause_has_subject and clause_verb_lemma is not None:
+            allowed_cases = ["Acc"]
+            governor_desc = f"Transitives Verb »{clause_verb_lemma}« erfordert den Akkusativ"
+        else:
+            allowed_cases = [noun_tok.get("gram_case") or "Nom"]
+            governor_desc = f"Erwarteter Kasus: {CASE_LABELS_DE.get(allowed_cases[0], allowed_cases[0])}"
 
-        correct_noun = np_info[f"{req_case.lower()}_{'pl' if is_plur else 'sg'}"]
-        if not correct_noun or correct_noun == "—":
-            correct_noun = noun_tok["text"]
+        fam = identify_determiner_family(tok["text"])
+        det_family = fam[0] if fam else "definite"
+        det_kind = fam[1] if fam else "definite"
 
-        parts = [correct_det]
-        if adj_tok is not None:
-            adj_lem = (adj_tok.get("lemma") or adj_tok["text"]).lower()
-            parts.append(inflect_adjective(adj_lem, req_case, g_key, det_type=det_kind))
-        parts.append(correct_noun)
-        replacement = " ".join(parts)
+        det_readings = DETERMINER_LOOKUP.get(det_low, [])
+        matched_case: str | None = None
+        for r_c, r_g, _, _ in det_readings:
+            if r_c in allowed_cases and r_g == g_key:
+                matched_case = r_c
+                break
 
-        span_start = det_tok["start"]
-        span_end = noun_tok["end"]
-        err_text = text[span_start:span_end]
-        if replacement != err_text:
-            extra_issues.append(
+        # Also check adjective inflection if present
+        adj_ok = True
+        if matched_case is not None and adj_toks:
+            for a_t in adj_toks:
+                a_lem = (a_t.get("lemma") or a_t["text"]).lower()
+                exp_adj = inflect_adjective(a_lem, matched_case, g_key, det_type=det_kind)
+                if exp_adj.lower() != a_t["text"].lower():
+                    adj_ok = False
+                    break
+
+        if matched_case == "Dat":
+            clause_has_dative_np = True
+
+        if matched_case is not None and adj_ok:
+            det_checks.append(
                 {
-                    "offset": span_start,
-                    "length": span_end - span_start,
-                    "end": span_end,
-                    "error_text": err_text,
-                    "message": f"{governor_desc} ({CASE_LABELS_DE[req_case]} · {g_key}).",
-                    "replacements": [replacement],
-                    "rule_id": "DEHILFE_VALENCY_CASE",
-                    "category": "CASUS_VALENZ",
-                    "issue_type": "grammar",
+                    "status": "valid",
+                    "span": [tok["start"], tok["end"]],
+                    "np_span": [tok["start"], noun_tok["end"]],
+                    "det_text": tok["text"],
+                    "noun_text": noun_tok["text"],
+                    "base_article": base_label,
+                    "case": matched_case,
+                    "case_label": CASE_LABELS_DE[matched_case],
+                    "message": f"✓ '{tok['text']}' ist korrekt ({CASE_LABELS_DE[matched_case]} · Basis: {base_label})",
+                    "replacements": [],
                 }
             )
-    return extra_issues
+        else:
+            target_c = allowed_cases[0]
+            cand_families = [det_family] + [f for f in ("definite", "possessive_mein", "indefinite") if f != det_family]
+            replacements: list[str] = []
+            for cfam in cand_families:
+                c_det = ARTICLE_TABLES[cfam][target_c][g_key]
+                if c_det == "—":
+                    continue
+                if tok["text"][0].isupper():
+                    c_det = c_det[0].upper() + c_det[1:]
+                c_kind = "definite" if cfam in ("definite", "demonstrative_dieser") else "indefinite"
+                parts = [c_det]
+                for a_t in adj_toks:
+                    a_lem = (a_t.get("lemma") or a_t["text"]).lower()
+                    parts.append(inflect_adjective(a_lem, target_c, g_key, det_type=c_kind))
+                corr_noun = np_info.get(f"{target_c.lower()}_{'pl' if is_plur else 'sg'}")
+                if not corr_noun or corr_noun == "—":
+                    corr_noun = noun_tok["text"]
+                parts.append(corr_noun)
+                rep_str = " ".join(parts)
+                if rep_str not in replacements:
+                    replacements.append(rep_str)
+
+            span_start = tok["start"]
+            span_end = noun_tok["end"]
+            err_text = text[span_start:span_end]
+            msg = f"{governor_desc} ({CASE_LABELS_DE[target_c]} · Basis: {base_label})."
+            det_checks.append(
+                {
+                    "status": "invalid",
+                    "span": [tok["start"], tok["end"]],
+                    "np_span": [span_start, span_end],
+                    "det_text": tok["text"],
+                    "noun_text": noun_tok["text"],
+                    "base_article": base_label,
+                    "case": target_c,
+                    "case_label": CASE_LABELS_DE[target_c],
+                    "message": msg,
+                    "replacements": replacements[:4],
+                }
+            )
+            if replacements and replacements[0] != err_text:
+                extra_issues.append(
+                    {
+                        "offset": span_start,
+                        "length": span_end - span_start,
+                        "end": span_end,
+                        "error_text": err_text,
+                        "message": msg,
+                        "replacements": replacements[:4],
+                        "rule_id": "DEHILFE_VALENCY_CASE",
+                        "category": "CASUS_VALENZ",
+                        "issue_type": "grammar",
+                    }
+                )
+
+        i = j + 1
+
+    return det_checks, extra_issues
 
 
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest) -> dict[str, Any]:
     s = get_state()
     syntax_res = s.syntax.analyze(req.text, engine=req.syntax_engine)
+    det_checks, valency_issues = _verify_all_determiner_agreements(req.text, syntax_res["tokens"], s.lexicon)
+
     if req.check_grammar:
         grammar_res = s.grammar.check(req.text)
-        valency_issues = _check_valency_case_errors(req.text, syntax_res["tokens"], s.lexicon)
         existing_spans = {(m["offset"], m["end"]) for m in grammar_res["matches"]}
         for vi in valency_issues:
             if (vi["offset"], vi["end"]) not in existing_spans:
                 grammar_res["matches"].append(vi)
         grammar_res["matches"].sort(key=lambda x: x["offset"])
     else:
-        grammar_res = {"matches": [], "latency_ms": 0.0, "language": "de-DE"}
+        grammar_res = {"matches": valency_issues, "latency_ms": 0.0, "language": "de-DE"}
+
     return {
         "syntax": syntax_res,
+        "determiner_checks": det_checks,
         "grammar": grammar_res,
     }
+
+
+@app.post("/api/transform_case")
+def transform_case(req: TransformCaseRequest) -> dict[str, Any]:
+    s = get_state()
+    return s.case_transformer.transform(
+        text=req.text,
+        cursor_pos=req.cursor_pos,
+        constituent_index=req.constituent_index,
+        include_sentence_rewrites=req.include_sentence_rewrites,
+        model=req.model,
+        syntax_engine=req.syntax_engine,
+    )
 
 
 @app.post("/api/prompt")

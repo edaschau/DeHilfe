@@ -49,6 +49,11 @@
         "id": "dbmdz/bert-base-german-cased",
         "license": "MIT",
         "role": "masked_lm_ranker"
+      },
+      {
+        "id": "Qwen/Qwen2.5-1.5B-Instruct",
+        "license": "Apache-2.0",
+        "role": "instruct_case_rewriter"
       }
     ],
     "languagetool_lang": "de-DE"

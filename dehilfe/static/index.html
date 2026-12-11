@@ -33,6 +33,7 @@
         </select>
       </label>
 
+      <button id="caseMenuBtn" class="btn" type="button" title="Open Kasus Switcher (Alt+K or Alt+C)">Kasus Menu (Alt+K)</button>
       <button id="compareBtn" class="btn btn-accent" type="button">Compare CL Engines</button>
       <button id="articlesRefBtn" class="btn btn-ghost" type="button">Artikel Matrix</button>
     </div>
@@ -47,11 +48,11 @@
           <strong id="modeLabel">DE Live Mode</strong>
         </div>
         <div class="shortcut-hints">
-          <span><kbd>Tab</kbd> Toggle EN→DE Lookup</span>
+          <span><kbd>Tab</kbd> EN→DE Lookup</span>
+          <span><kbd>Alt+K</kbd> Kasus Menu (Nom/Akk/Dat/Gen)</span>
           <span><kbd>↑</kbd><kbd>↓</kbd> Select</span>
-          <span><kbd>Enter</kbd> Accept Word</span>
-          <span><kbd>Shift+Enter</kbd> Newline</span>
-          <span><kbd>Esc</kbd> Dismiss</span>
+          <span><kbd>Enter</kbd> Accept</span>
+          <span><kbd>Esc</kbd> Close</span>
         </div>
         <div class="latency-pills">
           <span id="promptLatencyPill" class="metric-pill">Prompt: — ms</span>
@@ -62,14 +63,17 @@
 
       <div class="slot-banner" id="slotBanner">
         <span class="slot-tag">Active Grammar Slot</span>
-        <span id="slotReasonText">Start typing in German, or press Tab to search by English meaning…</span>
+        <span id="slotReasonText">Start typing in German, press Tab for English→German, or Alt+K to transform Kasus…</span>
+        <span id="detCheckBadge" class="det-check-badge hidden"></span>
       </div>
 
       <div class="editor-wrapper" id="editorWrapper">
+        <!-- Synchronized Live Highlight Backdrop (Green Verified Articles, Red Wrong Articles, LT Squiggles) -->
+        <div id="editorBackdrop" class="editor-backdrop" aria-hidden="true"></div>
         <textarea
           id="editor"
           spellcheck="false"
-          placeholder="Schreiben Sie hier auf Deutsch (z. B. »Ich helfe dem kleinen …«) — drücken Sie [Tab], um ein englisches Wort einzugeben und kontextpassend einzufügen!"
+          placeholder="Schreiben Sie hier auf Deutsch (z. B. »Ich kaufe Aut…« oder »Ich helfe dem kleinen …«) — [Tab] für Englisch→Deutsch, [Alt+K] für Kasus-Wechsel!"
         >Ich gebe dem kleinen Hund einen Knochen wegen des starken Regens.</textarea>
         <div id="caretMirror" class="caret-mirror" aria-hidden="true"></div>
 
@@ -81,11 +85,34 @@
               id="enQueryInput"
               type="text"
               autocomplete="off"
-              placeholder="Type English meaning (e.g. help, student, read, book)…"
+              placeholder="Type English meaning (e.g. car, help, student, read, book)…"
             />
           </div>
           <div id="suggestHeader" class="suggest-header"></div>
           <ul id="suggestList" class="suggest-list"></ul>
+        </div>
+
+        <!-- Hotkey (Alt+K / Alt+C) Case & Constituent / Sentence Switcher Dropdown -->
+        <div id="casePopup" class="case-popup hidden" role="dialog" aria-label="Kasus Transformation Menu">
+          <div class="case-popup-top">
+            <div class="case-title-row">
+              <span class="case-chip">KASUS SWITCHER</span>
+              <span id="caseBaseInfo" class="case-base-info"></span>
+              <div class="case-scope-toggle">
+                <button id="scopeConstituentBtn" class="scope-btn active" type="button" title="Replace constituent only (Enter)">Constituent</button>
+                <button id="scopeSentenceBtn" class="scope-btn" type="button" title="Adapt whole sentence via Qwen2.5-1.5B GPU (Shift+Enter)">Whole Sentence (1.5B GPU)</button>
+              </div>
+            </div>
+            <div id="caseConstituentTabs" class="case-constituent-tabs"></div>
+          </div>
+          <ul id="caseOptionsList" class="case-options-list"></ul>
+          <div class="case-popup-footer">
+            <span><kbd>←</kbd><kbd>→</kbd> Cycle Constituent</span>
+            <span><kbd>↑</kbd><kbd>↓</kbd> / <kbd>1-4</kbd> Pick Case</span>
+            <span><kbd>Enter</kbd> Apply</span>
+            <span><kbd>Shift+Enter</kbd> Apply Full Sentence</span>
+            <span><kbd>Esc</kbd> Close</span>
+          </div>
         </div>
       </div>
 

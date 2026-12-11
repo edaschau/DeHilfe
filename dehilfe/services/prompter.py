@@ -19,34 +19,65 @@ import time
 from pathlib import Path
 from typing import Any
 
-import torch
-from transformers import AutoModelForCausalLM, AutoModelForMaskedLM, AutoTokenizer
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HF_CACHE_DIR = REPO_ROOT / ".cache" / "huggingface"
+HF_HUB_CACHE = HF_CACHE_DIR / "hub"
+os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
 
-from dehilfe.services.lexicon import LexiconService
-from dehilfe.services.paradigms import (
+import torch  # noqa: E402
+from transformers import AutoModelForCausalLM, AutoModelForMaskedLM, AutoTokenizer  # noqa: E402
+
+from dehilfe.services.lexicon import LexiconService  # noqa: E402
+from dehilfe.services.paradigms import (  # noqa: E402
     ARTICLE_TABLES,
     CASE_LABELS_DE,
     CONTRACTIONS,
     COPULA_VERBS,
     DATIVE_VERBS,
+    DETERMINER_EN_LABELS,
+    DITRANSITIVE_DAT_FIRST_VERBS,
     DITRANSITIVE_VERBS,
+    GENDER_ARTICLES,
     GENITIVE_VERBS,
     MIXED_DET_LEMMAS,
     MODAL_VERBS,
     PREPOSITION_VALENCY,
     PRONOUN_PARADIGMS,
     WEAK_DET_LEMMAS,
+    identify_determiner_family,
     inflect_adjective,
     resolve_determiner_candidates,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-HF_CACHE_DIR = REPO_ROOT / ".cache" / "huggingface"
-os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
-
 WORD_TAIL_RE = re.compile(r"([A-Za-zÄÖÜäöüß]+)$")
 WORD_HEAD_RE = re.compile(r"^\s*([A-Za-zÄÖÜäöüß]+)")
 TOKEN_SPLIT_RE = re.compile(r"[A-Za-zÄÖÜäöüß]+|[.,!?;:]")
+TRAILING_DET_RE = re.compile(r"(?:^|(?<=\s))(?P<det>[A-Za-zÄÖÜäöüß]+)(?:\s+(?P<adj>[a-zäöüß]+))?\s+$")
+SENT_START_AFTER_PUNCT_RE = re.compile(r"[.!?\n]\s*$")
+
+
+def _is_sentence_initial(context_before: str) -> bool:
+    if not context_before or not context_before.strip():
+        return True
+    return bool(SENT_START_AFTER_PUNCT_RE.search(context_before))
+
+
+def _load_hf_with_local_cache(loader_cls: Any, model_id: str, **kwargs: Any) -> Any:
+    HF_HUB_CACHE.mkdir(parents=True, exist_ok=True)
+    try:
+        return loader_cls.from_pretrained(
+            model_id,
+            cache_dir=str(HF_HUB_CACHE),
+            local_files_only=True,
+            **kwargs,
+        )
+    except Exception:
+        return loader_cls.from_pretrained(
+            model_id,
+            cache_dir=str(HF_HUB_CACHE),
+            local_files_only=False,
+            **kwargs,
+        )
 
 SUBORDINATING_CONJ = {
     "weil", "dass", "obwohl", "wenn", "als", "während", "bevor",
@@ -190,7 +221,7 @@ class SymbolicSlotAnalyzer:
                         governing_verb_valency = "Dat"
                     elif v_lemma in GENITIVE_VERBS:
                         governing_verb_valency = "Gen"
-                    elif v_lemma in DITRANSITIVE_VERBS:
+                    elif v_lemma in DITRANSITIVE_DAT_FIRST_VERBS:
                         governing_verb_valency = "Dat+Acc"
                     else:
                         governing_verb_valency = "Acc"
@@ -199,6 +230,10 @@ class SymbolicSlotAnalyzer:
             "current_prefix": current_prefix,
             "context_before_prefix": context_before_prefix,
             "active_clause": active_clause.strip(),
+            "clause_words_lower": words_lower,
+            "governing_verb_lemma": governing_verb_lemma,
+            "governing_verb_valency": governing_verb_valency,
+            "has_motion_verb": has_motion_verb,
             "right_word": right_word,
             "is_subordinate": is_subordinate,
             "expected_role": "open",
@@ -431,23 +466,25 @@ class CausalQwenRanker:
         with self._lock:
             if self._model is not None:
                 return
-            HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            tok = AutoTokenizer.from_pretrained(self.hf_id)
+            tok = _load_hf_with_local_cache(AutoTokenizer, self.hf_id)
             if tok.pad_token is None:
                 tok.pad_token = tok.eos_token
-            mdl = AutoModelForCausalLM.from_pretrained(
+            mdl = _load_hf_with_local_cache(
+                AutoModelForCausalLM,
                 self.hf_id,
                 dtype=self.dtype,
+                low_cpu_mem_usage=True,
             ).to(self.device)
             mdl.eval()
 
-            # Pre-index whole-word space-prefixed German tokens for instant open-ended next-word proposals
-            word_toks: list[tuple[int, str]] = []
+            # Fast vocab scan (~60 ms) for space-prefixed whole German words ('Ġ...')
             alpha_re = re.compile(r"^[A-Za-zÄÖÜäöüß]{2,20}$")
-            for tid in range(min(len(tok), 152000)):
-                decoded = tok.decode([tid])
-                if decoded.startswith(" ") and alpha_re.match(decoded[1:]):
-                    word_toks.append((tid, decoded[1:]))
+            cand_tids = [tid for tok_str, tid in tok.get_vocab().items() if tok_str.startswith("Ġ") and len(tok_str) <= 24]
+            decoded_list = tok.batch_decode([[tid] for tid in cand_tids])
+            word_toks: list[tuple[int, str]] = []
+            for tid, dec in zip(cand_tids, decoded_list):
+                if dec.startswith(" ") and alpha_re.match(dec[1:]):
+                    word_toks.append((tid, dec[1:]))
 
             self._tokenizer = tok
             self._model = mdl
@@ -562,11 +599,12 @@ class MaskedGermanBertRanker:
         with self._lock:
             if self._model is not None:
                 return
-            HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            tok = AutoTokenizer.from_pretrained(self.hf_id)
-            mdl = AutoModelForMaskedLM.from_pretrained(
+            tok = _load_hf_with_local_cache(AutoTokenizer, self.hf_id)
+            mdl = _load_hf_with_local_cache(
+                AutoModelForMaskedLM,
                 self.hf_id,
                 dtype=self.dtype,
+                low_cpu_mem_usage=True,
             ).to(self.device)
             mdl.eval()
 
@@ -677,6 +715,281 @@ class NeuroSymbolicPrompter:
             return self.bert_ranker
         return self.qwen_ranker
 
+    def _extract_prev_det_context(self, context_before_prefix: str) -> dict[str, Any] | None:
+        """Detect if an article/possessive/pronoun (+ optional adjective) immediately precedes the cursor/word."""
+        if not context_before_prefix or not context_before_prefix[-1].isspace():
+            return None
+        # Do not cross sentence/clause punctuation right before the cursor
+        if re.search(r"[.,!?;:\n]\s*$", context_before_prefix):
+            return None
+
+        # Isolate active clause tail from the right
+        last_punct = None
+        for pm in re.finditer(r"[.,!?;:\n]", context_before_prefix):
+            last_punct = pm
+        clause_offset = last_punct.end() if last_punct else 0
+        clause_tail = context_before_prefix[clause_offset:]
+
+        tok_matches = list(re.finditer(r"[A-Za-zÄÖÜäöüß]+", clause_tail))
+        if not tok_matches:
+            return None
+
+        accidental_pron_to_poss = {
+            "ich": "possessive_mein",
+            "mich": "possessive_mein",
+            "du": "possessive_dein",
+            "dich": "possessive_dein",
+            "er": "possessive_sein",
+            "ihn": "possessive_sein",
+            "es": "possessive_sein",
+            "wir": "possessive_unser",
+        }
+
+        last_m = tok_matches[-1]
+        last_w = last_m.group(0)
+        last_l = last_w.lower()
+
+        det_m = None
+        adj_m = None
+        is_accidental_pronoun = False
+
+        if last_l in DETERMINER_LOOKUP:
+            det_m = last_m
+        elif (
+            len(tok_matches) >= 2
+            and tok_matches[-2].group(0).lower() in DETERMINER_LOOKUP
+            and last_w[0].islower()
+            and last_l not in PREPOSITION_VALENCY
+            and last_l not in PERF_AUX_FORMS
+            and last_l not in MODAL_INF_FORMS
+        ):
+            det_m = tok_matches[-2]
+            adj_m = last_m
+        elif len(tok_matches) >= 2 and last_l in accidental_pron_to_poss:
+            det_m = last_m
+            is_accidental_pronoun = True
+        else:
+            return None
+
+        det_word = det_m.group(0)
+        adj_word = adj_m.group(0) if adj_m else None
+        det_start = clause_offset + det_m.start()
+        det_end = clause_offset + (adj_m.end() if adj_m else det_m.end())
+        context_before_det = context_before_prefix[:det_start]
+        outer_slot = self.slot_analyzer.analyze(context_before_det, "")
+
+        outer_case = outer_slot.get("expected_case") or "Nom"
+        allowed_cases = [outer_case]
+
+        before_words = outer_slot.get("clause_words_lower") or []
+        last_before = before_words[-1] if before_words else ""
+        if last_before in PREPOSITION_VALENCY:
+            gov_c, _ = PREPOSITION_VALENCY[last_before]
+            if "|" in gov_c and not outer_slot.get("has_motion_verb"):
+                allowed_cases = ["Dat", "Acc"]
+            else:
+                allowed_cases = gov_c.split("|")
+        elif outer_slot.get("governing_verb_valency") == "Dat+Acc":
+            has_prior_dat = any(
+                w in ("mir", "dir", "ihm", "ihr", "uns", "euch", "ihnen", "dem", "einem", "meinem", "der", "einer")
+                for w in before_words[1:]
+            )
+            if not has_prior_dat:
+                allowed_cases = ["Dat", "Acc"]
+
+        if is_accidental_pronoun:
+            det_family = accidental_pron_to_poss[last_l]
+            det_kind = "indefinite"
+        else:
+            fam = identify_determiner_family(det_word)
+            det_family = fam[0] if fam else "definite"
+            det_kind = fam[1] if fam else "definite"
+
+        return {
+            "det_text": f"{det_word} {adj_word}" if adj_word else det_word,
+            "det_only_text": det_word,
+            "det_span": [det_start, det_end],
+            "adj_text": adj_word,
+            "is_accidental_pronoun": is_accidental_pronoun,
+            "context_before_det": context_before_det,
+            "is_clause_start": _is_sentence_initial(context_before_det),
+            "primary_case": allowed_cases[0],
+            "allowed_cases": allowed_cases,
+            "det_family": det_family,
+            "det_kind": det_kind,
+            "outer_reason": outer_slot.get("slot_reason", ""),
+        }
+
+    def _preferred_determiner_families(self, clause_words_lower: list[str], is_plural: bool) -> list[str]:
+        """Select context-appropriate determiner & possessive families (e.g., das Auto, mein Auto, ein Auto, sein Auto)."""
+        fams = ["definite", "possessive_mein"]
+        if not is_plural:
+            fams.append("indefinite")
+        if clause_words_lower:
+            subj = clause_words_lower[0]
+            if subj == "du":
+                fams.append("possessive_dein")
+            elif subj in ("er", "es", "man", "der", "ein"):
+                fams.append("possessive_sein")
+            elif subj in ("sie", "die", "eine"):
+                fams.append("possessive_ihr")
+            elif subj == "wir":
+                fams.append("possessive_unser")
+            elif subj == "ihr":
+                fams.append("possessive_euer")
+        if "possessive_sein" not in fams and len(fams) < 4:
+            fams.append("possessive_sein")
+        return fams
+
+    def _build_contextual_np_variants(
+        self,
+        noun_paradigm: dict[str, Any],
+        lemma: str,
+        gloss_en: str,
+        target_case: str,
+        is_plural: bool,
+        is_sentence_start: bool,
+        det_families: list[str],
+        adj_lemma: str | None = None,
+        fixes_wrong_det: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Generate inflected (Determiner/Possessive + [Adj] + Noun) options along with base 'der/die/das' info."""
+        gender = noun_paradigm.get("gender") or "Masc"
+        g_key = "Plur" if is_plural else gender
+        base_art = GENDER_ARTICLES.get(gender, "der")
+        base_label = f"{base_art} {lemma}"
+
+        n_col = f"{target_case.lower()}_{'pl' if is_plural else 'sg'}"
+        noun_form = noun_paradigm.get(n_col)
+        if not noun_form or noun_form == "—":
+            noun_form = lemma
+
+        variants: list[dict[str, Any]] = []
+        seen_phrases: set[str] = set()
+
+        for idx, fam in enumerate(det_families):
+            det_form = ARTICLE_TABLES.get(fam, ARTICLE_TABLES["definite"]).get(target_case, {}).get(g_key, "—")
+            if not det_form or det_form == "—":
+                continue
+            det_kind = "definite" if fam in ("definite", "demonstrative_dieser") else "indefinite"
+            det_out = det_form[0].upper() + det_form[1:] if is_sentence_start else det_form
+
+            parts = [det_out]
+            if adj_lemma:
+                parts.append(inflect_adjective(adj_lemma, target_case, g_key, det_type=det_kind))
+            parts.append(noun_form)
+            phrase = " ".join(parts)
+            if phrase in seen_phrases:
+                continue
+            seen_phrases.add(phrase)
+
+            det_en = DETERMINER_EN_LABELS.get(fam, "")
+            if fixes_wrong_det:
+                badge = f"Fix '{fixes_wrong_det}' → {CASE_LABELS_DE[target_case]} · Basis: {base_label}"
+            else:
+                badge = f"{CASE_LABELS_DE[target_case]} · Basis: {base_label}"
+
+            variants.append(
+                {
+                    "phrase": phrase,
+                    "lemma": lemma,
+                    "base_article": base_label,
+                    "gloss_en": f"({det_en}) {gloss_en}" if det_en else gloss_en,
+                    "grammar_badge": badge,
+                    "family_priority": 0.45 if idx == 0 else (0.25 if idx == 1 else 0.1),
+                }
+            )
+        return variants
+
+    def _evaluate_noun_with_prev_det(
+        self,
+        prev_det: dict[str, Any],
+        noun_paradigm: dict[str, Any],
+        lemma: str,
+        typed_surface: str = "",
+    ) -> dict[str, Any]:
+        """Check if the preceding article/possessive (and optional adjective) is valid for this noun in the sentence."""
+        gender = noun_paradigm.get("gender") or "Masc"
+        nom_pl = noun_paradigm.get("nom_pl") or "—"
+        dat_pl = noun_paradigm.get("dat_pl") or "—"
+        is_plur = bool(
+            typed_surface
+            and nom_pl != "—"
+            and (typed_surface.lower() == nom_pl.lower() or typed_surface.lower() == dat_pl.lower())
+        )
+        g_key = "Plur" if is_plur else gender
+        base_art = GENDER_ARTICLES.get(gender, "der")
+        base_label = f"{base_art} {lemma}"
+
+        det_low = prev_det.get("det_only_text", prev_det["det_text"]).lower()
+        det_readings = [] if prev_det.get("is_accidental_pronoun") else DETERMINER_LOOKUP.get(det_low, [])
+        allowed_cases = prev_det["allowed_cases"]
+
+        matched_case: str | None = None
+        for r_case, r_g, _, _ in det_readings:
+            if r_case in allowed_cases and r_g == g_key:
+                matched_case = r_case
+                break
+
+        # Also check adjective ending if an adjective stands between det and noun!
+        adj_ok = True
+        adj_lemma: str | None = None
+        if prev_det.get("adj_text"):
+            adj_raw = prev_det["adj_text"]
+            morphs = self.lexicon.analyze_morphology(adj_raw)
+            adj_m = [m for m in morphs if m["category"] == "ADJ"]
+            adj_lemma = (adj_m[0]["lemma"] if adj_m else adj_raw).lower()
+            if matched_case is not None:
+                expected_adj = inflect_adjective(adj_lemma, matched_case, g_key, det_type=prev_det["det_kind"])
+                if expected_adj.lower() != adj_raw.lower():
+                    adj_ok = False
+
+        if matched_case is not None and adj_ok:
+            n_col = f"{matched_case.lower()}_{'pl' if is_plur else 'sg'}"
+            inflected_noun = noun_paradigm.get(n_col)
+            if not inflected_noun or inflected_noun == "—":
+                inflected_noun = lemma
+            return {
+                "valid": True,
+                "matched_case": matched_case,
+                "is_plural": is_plur,
+                "gender": gender,
+                "base_article": base_label,
+                "adj_lemma": adj_lemma,
+                "inflected_noun": inflected_noun,
+                "check_info": {
+                    "status": "valid",
+                    "det_text": prev_det["det_text"],
+                    "span": prev_det["det_span"],
+                    "noun_lemma": lemma,
+                    "base_article": base_label,
+                    "case": matched_case,
+                    "case_label": CASE_LABELS_DE[matched_case],
+                    "message": f"✓ '{prev_det['det_text']}' ist korrekt ({CASE_LABELS_DE[matched_case]} · Basis: {base_label})",
+                },
+            }
+
+        target_c = prev_det["primary_case"]
+        return {
+            "valid": False,
+            "matched_case": target_c,
+            "is_plural": is_plur,
+            "gender": gender,
+            "base_article": base_label,
+            "adj_lemma": adj_lemma,
+            "inflected_noun": noun_paradigm.get(f"{target_c.lower()}_{'pl' if is_plur else 'sg'}") or lemma,
+            "check_info": {
+                "status": "invalid",
+                "det_text": prev_det["det_text"],
+                "span": prev_det["det_span"],
+                "noun_lemma": lemma,
+                "base_article": base_label,
+                "case": target_c,
+                "case_label": CASE_LABELS_DE[target_c],
+                "message": f"✗ '{prev_det['det_text']}' ist falsch für {base_label} im {CASE_LABELS_DE[target_c]} — Korrektur unten wählen",
+            },
+        }
+
     def _collect_german_candidates(
         self,
         slot: dict[str, Any],
@@ -711,7 +1024,7 @@ class NeuroSymbolicPrompter:
             if pfx_low and word.lower() == pfx_low and len(pfx_low) <= 3 and pos not in ("article", "pronoun", "preposition"):
                 return
             # Capitalize sentence-initial tokens automatically
-            if role == "subject_start" and not slot["context_before_prefix"].strip():
+            if role == "subject_start" and _is_sentence_initial(slot["context_before_prefix"]):
                 word = word[0].upper() + word[1:]
             if word in pool:
                 if grammar_bonus > pool[word]["grammar_bonus"]:
@@ -938,7 +1251,10 @@ class NeuroSymbolicPrompter:
         model: str = "qwen2.5-0.5b",
         limit: int = 8,
     ) -> dict[str, Any]:
-        """Live German smart word/article/verb prompting while typing."""
+        """Live German smart word/article/verb prompting while typing, including:
+        - Live verification of preceding article/possessive when typing a noun (green if valid, red + fix options if wrong)
+        - Multi-determiner contextual noun prompting ('das Auto', 'mein Auto', 'ein Auto' + 'Basis: das Auto') when typing a bare noun.
+        """
         t0 = time.perf_counter()
         c_pos = len(text) if cursor_pos is None else max(0, min(len(text), cursor_pos))
         left_text = text[:c_pos]
@@ -946,20 +1262,189 @@ class NeuroSymbolicPrompter:
 
         slot = self.slot_analyzer.analyze(left_text, right_text)
         ranker = self._get_ranker(model)
+        prefix = slot["current_prefix"]
+        prefix_len = len(prefix)
+        default_replace_start = c_pos - prefix_len
+
+        prev_det = self._extract_prev_det_context(slot["context_before_prefix"])
+        prev_determiner_check: dict[str, Any] | None = None
+        special_noun_items: list[dict[str, Any]] = []
+
+        # Check if user is typing a German noun prefix (e.g., 'Aut', 'Hund', 'Student', or lowercase 'aut' >= 3 chars)
+        is_likely_noun_typing = bool(
+            prefix
+            and (
+                (prefix[0].isupper() and len(prefix) >= 2)
+                or (len(prefix) >= 3 and prefix.lower() not in DETERMINER_LOOKUP and prefix.lower() not in PREPOSITION_VALENCY)
+            )
+        )
+
+        if is_likely_noun_typing:
+            raw_noun_hits = self.lexicon.query_german_candidates(prefix=prefix, pos_filter="noun", limit=14)
+            # Deduplicate by noun lemma preserving rank order
+            noun_lemmas: list[dict[str, Any]] = []
+            seen_n_lemmas: set[str] = set()
+            for nh in raw_noun_hits:
+                if nh["lemma"] not in seen_n_lemmas:
+                    seen_n_lemmas.add(nh["lemma"])
+                    noun_lemmas.append(nh)
+                if len(noun_lemmas) >= 4:
+                    break
+
+            if noun_lemmas:
+                if prev_det is not None:
+                    # CASE A: User already wrote a preceding article/possessive (e.g. 'das Aut' or 'der Aut' or 'meine Aut')!
+                    for n_idx, nh in enumerate(noun_lemmas):
+                        p_full = self.lexicon.get_full_paradigm(nh["lemma"])
+                        np_info = p_full.get("noun_paradigm")
+                        if not np_info:
+                            continue
+                        eval_res = self._evaluate_noun_with_prev_det(prev_det, np_info, nh["lemma"], typed_surface=nh["form"])
+                        if n_idx == 0:
+                            prev_determiner_check = eval_res["check_info"]
+
+                        if eval_res["valid"]:
+                            # Preceding article is VALID -> green highlight + complete the inflected noun!
+                            special_noun_items.append(
+                                {
+                                    "word": eval_res["inflected_noun"],
+                                    "score_left_ctx": slot["context_before_prefix"],
+                                    "replace_range": [default_replace_start, c_pos],
+                                    "lemma": nh["lemma"],
+                                    "base_article": eval_res["base_article"],
+                                    "pos": "noun",
+                                    "gloss_en": nh["primary_gloss"],
+                                    "grammar_badge": f"✓ {prev_det['det_text']} {eval_res['inflected_noun']} ({CASE_LABELS_DE[eval_res['matched_case']]} · Basis: {eval_res['base_article']})",
+                                    "grammar_bonus": 4.4 - (0.25 * n_idx),
+                                    "lexical_prior": min(1.5, math.log1p(int(nh.get("sense_count") or 1)) * 0.4),
+                                }
+                            )
+                        else:
+                            # Preceding article is WRONG -> prompt corrected 'das Auto' / 'mein Auto' / 'ein Auto' replacing wrong det + prefix!
+                            base_fams = self._preferred_determiner_families(
+                                slot.get("clause_words_lower") or [],
+                                is_plural=eval_res["is_plural"],
+                            )
+                            # Put the user's intended determiner family first (e.g. 'meine Aut' -> 'mein Auto' #1!)
+                            ordered_fams = [prev_det["det_family"]] + [f for f in base_fams if f != prev_det["det_family"]]
+                            fixes = self._build_contextual_np_variants(
+                                noun_paradigm=np_info,
+                                lemma=nh["lemma"],
+                                gloss_en=nh["primary_gloss"],
+                                target_case=eval_res["matched_case"],
+                                is_plural=eval_res["is_plural"],
+                                is_sentence_start=prev_det["is_clause_start"],
+                                det_families=ordered_fams[:4],
+                                adj_lemma=eval_res["adj_lemma"],
+                                fixes_wrong_det=prev_det["det_text"],
+                            )
+                            for v in fixes:
+                                special_noun_items.append(
+                                    {
+                                        "word": v["phrase"],
+                                        "score_left_ctx": prev_det["context_before_det"],
+                                        "replace_range": [prev_det["det_span"][0], c_pos],
+                                        "lemma": nh["lemma"],
+                                        "base_article": v["base_article"],
+                                        "pos": "noun_phrase",
+                                        "gloss_en": v["gloss_en"],
+                                        "grammar_badge": v["grammar_badge"],
+                                        "grammar_bonus": 4.6 + v["family_priority"] - (0.3 * n_idx),
+                                        "lexical_prior": min(1.5, math.log1p(int(nh.get("sense_count") or 1)) * 0.4),
+                                    }
+                                )
+
+                elif slot["expected_role"] not in ("v2_finite_verb", "infinitive_after_zu", "satzklammer_pp2", "satzklammer_inf", "preposition_before_np"):
+                    # CASE B: User is typing a bare noun ('Aut' in 'Ich kaufe Aut' or 'mit Aut' or 'Aut ist schnell')
+                    # -> Prompt 'das Auto', 'mein Auto', 'ein Auto' in the exact sentence case alongside 'Basis: das Auto'!
+                    target_case = slot.get("expected_case") or "Nom"
+                    is_sent_start = _is_sentence_initial(slot["context_before_prefix"])
+                    for n_idx, nh in enumerate(noun_lemmas[:3]):
+                        p_full = self.lexicon.get_full_paradigm(nh["lemma"])
+                        np_info = p_full.get("noun_paradigm")
+                        if not np_info:
+                            continue
+                        is_plur = nh.get("number") == "Plur" and nh["form"] == np_info.get("nom_pl") and nh["form"] != np_info.get("nom_sg")
+                        fams = self._preferred_determiner_families(slot.get("clause_words_lower") or [], is_plural=is_plur)
+                        np_variants = self._build_contextual_np_variants(
+                            noun_paradigm=np_info,
+                            lemma=nh["lemma"],
+                            gloss_en=nh["primary_gloss"],
+                            target_case=target_case,
+                            is_plural=is_plur,
+                            is_sentence_start=is_sent_start,
+                            det_families=fams[:4],
+                        )
+                        for v in np_variants:
+                            special_noun_items.append(
+                                {
+                                    "word": v["phrase"],
+                                    "score_left_ctx": slot["context_before_prefix"],
+                                    "replace_range": [default_replace_start, c_pos],
+                                    "lemma": nh["lemma"],
+                                    "base_article": v["base_article"],
+                                    "pos": "noun_phrase",
+                                    "gloss_en": v["gloss_en"],
+                                    "grammar_badge": v["grammar_badge"],
+                                    "grammar_bonus": 5.4 + v["family_priority"] - (0.3 * n_idx),
+                                    "lexical_prior": min(1.5, math.log1p(int(nh.get("sense_count") or 1)) * 0.4),
+                                }
+                            )
+
         candidates = self._collect_german_candidates(slot, ranker, right_text)
 
-        cand_words = [c["word"] for c in candidates]
-        lm_scores = ranker.score_candidates(slot["context_before_prefix"], cand_words, right_text)
-
-        ranked: list[dict[str, Any]] = []
+        # Score standard candidates against context_before_prefix, and any det-replacing NP fixes against context_before_det
+        by_ctx: dict[str, list[str]] = {}
         for c in candidates:
-            lm_lp = lm_scores.get(c["word"], -12.0)
+            by_ctx.setdefault(slot["context_before_prefix"], []).append(c["word"])
+        for sp in special_noun_items:
+            by_ctx.setdefault(sp["score_left_ctx"], []).append(sp["word"])
+
+        lm_scores_by_ctx: dict[str, dict[str, float]] = {}
+        for ctx_str, w_list in by_ctx.items():
+            dedup_w = list(dict.fromkeys(w_list))
+            lm_scores_by_ctx[ctx_str] = ranker.score_candidates(ctx_str, dedup_w, right_text)
+
+        ranked_map: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+        for sp in special_noun_items:
+            lm_lp = lm_scores_by_ctx.get(sp["score_left_ctx"], {}).get(sp["word"], -11.0)
+            total_score = lm_lp + sp["grammar_bonus"] + (0.35 * sp["lexical_prior"])
+            rr = sp["replace_range"]
+            key = (sp["word"], rr[0], rr[1])
+            ranked_map[key] = {
+                "insert_text": sp["word"],
+                "display_word": sp["word"],
+                "replace_range": rr,
+                "lemma": sp["lemma"],
+                "base_article": sp.get("base_article"),
+                "pos": sp["pos"],
+                "gloss_en": sp["gloss_en"],
+                "grammar_badge": sp["grammar_badge"],
+                "lm_logprob": round(lm_lp, 3),
+                "grammar_bonus": round(sp["grammar_bonus"], 2),
+                "score": round(total_score, 3),
+            }
+
+        # Suppress bare singular countable nouns when we already generated full Artikel/Possessiv + Nomen options!
+        generated_np_lemmas = {sp["lemma"] for sp in special_noun_items if sp["pos"] == "noun_phrase"}
+        suppress_bare_invalid_noun = bool(prev_determiner_check and prev_determiner_check["status"] == "invalid")
+        for c in candidates:
+            if suppress_bare_invalid_noun and c["pos"] == "noun":
+                continue
+            if c["pos"] == "noun" and c["lemma"] in generated_np_lemmas and prev_det is None:
+                continue
+            lm_lp = lm_scores_by_ctx.get(slot["context_before_prefix"], {}).get(c["word"], -12.0)
             total_score = lm_lp + c["grammar_bonus"] + (0.35 * c["lexical_prior"])
-            ranked.append(
-                {
+            rr = [default_replace_start, c_pos]
+            key = (c["word"], rr[0], rr[1])
+            if key not in ranked_map or total_score > ranked_map[key]["score"]:
+                ranked_map[key] = {
                     "insert_text": c["word"],
                     "display_word": c["word"],
+                    "replace_range": rr,
                     "lemma": c["lemma"],
+                    "base_article": None,
                     "pos": c["pos"],
                     "gloss_en": c["gloss_en"],
                     "grammar_badge": c["grammar_badge"],
@@ -967,19 +1452,18 @@ class NeuroSymbolicPrompter:
                     "grammar_bonus": round(c["grammar_bonus"], 2),
                     "score": round(total_score, 3),
                 }
-            )
 
-        ranked.sort(key=lambda x: x["score"], reverse=True)
-        prefix_len = len(slot["current_prefix"])
-        replace_start = c_pos - prefix_len
+        ranked = sorted(ranked_map.values(), key=lambda x: x["score"], reverse=True)
+        top_replace_range = ranked[0]["replace_range"] if ranked else [default_replace_start, c_pos]
 
         return {
             "mode": "german",
             "model": ranker.model_name,
             "device": ranker.device,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "replace_range": [replace_start, c_pos],
-            "current_prefix": slot["current_prefix"],
+            "replace_range": top_replace_range,
+            "current_prefix": prefix,
+            "prev_determiner_check": prev_determiner_check,
             "slot": {
                 "expected_role": slot["expected_role"],
                 "expected_case": slot["expected_case"],
@@ -1000,8 +1484,11 @@ class NeuroSymbolicPrompter:
         model: str = "qwen2.5-0.5b",
         limit: int = 8,
     ) -> dict[str, Any]:
-        """Tab-triggered English->German lookup: finds German words matching the English meaning,
-        auto-inflects them for the active sentence grammar slot, and ranks them in context via LM!
+        """Tab-triggered English->German lookup:
+        - Finds German words matching the English meaning + explanations
+        - Checks any preceding article/possessive (highlighting green if valid, or replacing wrong article if invalid)
+        - For nouns without a preceding article, prompts context-ranked 'das Auto' / 'mein Auto' / 'ein Auto'
+          in the exact sentence case alongside the basic 'der / die / das' gender!
         """
         t0 = time.perf_counter()
         c_pos = len(text) if cursor_pos is None else max(0, min(len(text), cursor_pos))
@@ -1017,6 +1504,7 @@ class NeuroSymbolicPrompter:
                 "model": model,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "replace_range": [c_pos, c_pos],
+                "prev_determiner_check": None,
                 "slot": {"reason": slot["slot_reason"], "expected_case": slot["expected_case"]},
                 "suggestions": [],
             }
@@ -1029,9 +1517,116 @@ class NeuroSymbolicPrompter:
         exp_num = slot.get("expected_number")
         exp_vslot = slot.get("expected_verb_slot")
         det_type = slot.get("det_type", "definite")
-        include_art = bool(slot.get("include_article_on_en_noun"))
 
+        prev_det = self._extract_prev_det_context(left_text)
+        prev_determiner_check: dict[str, Any] | None = None
+        is_sent_start = _is_sentence_initial(left_text)
+
+        noun_rank_counter = 0
         for hit in lex_hits:
+            lexical_bonus = (2.2 if hit["lexical_match_tier"] == 0 else (1.2 if hit["lexical_match_tier"] == 1 else 0.0)) + min(
+                1.4, math.log1p(hit["sense_count"]) * 0.35
+            )
+
+            # Specialized multi-determiner & prev-article verification path for NOUNS!
+            if hit["pos"] == "noun" and hit.get("noun_forms"):
+                np_info = hit["noun_forms"]
+                noun_rank_counter += 1
+
+                if prev_det is not None:
+                    eval_res = self._evaluate_noun_with_prev_det(prev_det, np_info, hit["lemma"])
+
+                    if eval_res["valid"]:
+                        prepared.append(
+                            {
+                                "insert_text": eval_res["inflected_noun"],
+                                "display_word": eval_res["inflected_noun"],
+                                "replace_range": [c_pos, c_pos],
+                                "score_left_ctx": left_text,
+                                "_det_check": eval_res["check_info"],
+                                "lemma": hit["lemma"],
+                                "base_article": eval_res["base_article"],
+                                "article": hit.get("article"),
+                                "pos": "noun",
+                                "valency": None,
+                                "gloss_en": hit["gloss_en"],
+                                "all_glosses": hit.get("all_glosses", [hit["gloss_en"]]),
+                                "grammar_badge": f"✓ {prev_det['det_text']} {eval_res['inflected_noun']} ({CASE_LABELS_DE[eval_res['matched_case']]} · Basis: {eval_res['base_article']})",
+                                "pos_bonus": 3.2,
+                                "lexical_bonus": lexical_bonus,
+                            }
+                        )
+                    else:
+                        base_fams = self._preferred_determiner_families(slot.get("clause_words_lower") or [], is_plural=False)
+                        ordered_fams = [prev_det["det_family"]] + [f for f in base_fams if f != prev_det["det_family"]]
+                        fixes = self._build_contextual_np_variants(
+                            noun_paradigm=np_info,
+                            lemma=hit["lemma"],
+                            gloss_en=hit["gloss_en"],
+                            target_case=eval_res["matched_case"],
+                            is_plural=False,
+                            is_sentence_start=prev_det["is_clause_start"],
+                            det_families=ordered_fams[: (3 if noun_rank_counter <= 2 else 1)],
+                            adj_lemma=eval_res["adj_lemma"],
+                            fixes_wrong_det=prev_det["det_text"],
+                        )
+                        for v in fixes:
+                            prepared.append(
+                                {
+                                    "insert_text": v["phrase"],
+                                    "display_word": v["phrase"],
+                                    "replace_range": [prev_det["det_span"][0], c_pos],
+                                    "score_left_ctx": prev_det["context_before_det"],
+                                    "_det_check": eval_res["check_info"],
+                                    "lemma": hit["lemma"],
+                                    "base_article": v["base_article"],
+                                    "article": hit.get("article"),
+                                    "pos": "noun_phrase",
+                                    "valency": None,
+                                    "gloss_en": v["gloss_en"],
+                                    "all_glosses": hit.get("all_glosses", [hit["gloss_en"]]),
+                                    "grammar_badge": v["grammar_badge"],
+                                    "pos_bonus": 3.1 + v["family_priority"],
+                                    "lexical_bonus": lexical_bonus,
+                                }
+                            )
+                    continue
+
+                # No preceding determiner -> generate 'das Auto', 'mein Auto', 'ein Auto' in target case for top nouns!
+                if role not in ("v2_finite_verb", "infinitive_after_zu", "satzklammer_pp2", "satzklammer_inf"):
+                    target_case = exp_case or "Nom"
+                    fams = self._preferred_determiner_families(slot.get("clause_words_lower") or [], is_plural=(exp_num == "Plur"))
+                    np_variants = self._build_contextual_np_variants(
+                        noun_paradigm=np_info,
+                        lemma=hit["lemma"],
+                        gloss_en=hit["gloss_en"],
+                        target_case=target_case,
+                        is_plural=(exp_num == "Plur"),
+                        is_sentence_start=is_sent_start,
+                        det_families=fams[: (3 if noun_rank_counter <= 3 else 1)],
+                    )
+                    for v in np_variants:
+                        prepared.append(
+                            {
+                                "insert_text": v["phrase"],
+                                "display_word": v["phrase"],
+                                "replace_range": [c_pos, c_pos],
+                                "score_left_ctx": left_text,
+                                "lemma": hit["lemma"],
+                                "base_article": v["base_article"],
+                                "article": hit.get("article"),
+                                "pos": "noun_phrase",
+                                "valency": None,
+                                "gloss_en": v["gloss_en"],
+                                "all_glosses": hit.get("all_glosses", [hit["gloss_en"]]),
+                                "grammar_badge": v["grammar_badge"],
+                                "pos_bonus": 2.4 + v["family_priority"],
+                                "lexical_bonus": lexical_bonus,
+                            }
+                        )
+                    continue
+
+            # Non-noun lexemes (verbs, adjectives, adverbs, prepositions...)
             allowed_g_list = slot.get("allowed_genders") or []
             fallback_g = exp_gender or (allowed_g_list[0] if allowed_g_list else "Masc")
             insert_word, form_badge = self.lexicon.inflect_lexeme_for_slot(
@@ -1041,33 +1636,25 @@ class NeuroSymbolicPrompter:
                 expected_gender=fallback_g,
                 expected_verb_slot=exp_vslot,
                 det_type=det_type if det_type != "none" else "strong",
-                include_article=include_art,
+                include_article=False,
             )
-            if role == "subject_start" and not left_text.strip() and insert_word:
+            if is_sent_start and insert_word:
                 insert_word = insert_word[0].upper() + insert_word[1:]
 
-            # Compute grammatical POS alignment bonus
             pos_bonus = 0.0
             if role in ("v2_finite_verb", "infinitive_after_zu", "satzklammer_pp2", "satzklammer_inf") and hit["pos"] == "verb":
-                pos_bonus = 3.0
-            elif role in ("noun_or_adj_after_det", "noun_after_adj") and hit["pos"] in ("noun", "adj"):
-                allowed_g = slot.get("allowed_genders") or ([exp_gender] if exp_gender else [])
-                if hit["pos"] == "noun" and allowed_g and hit.get("gender") not in allowed_g:
-                    pos_bonus = -2.5  # Demote noun whose grammatical gender clashes with already-typed article!
-                else:
-                    pos_bonus = 2.8
-            elif role in ("subject_start", "after_preposition", "verb_object") and hit["pos"] == "noun":
-                pos_bonus = 2.0
-
-            lexical_bonus = (2.2 if hit["lexical_match_tier"] == 0 else (1.2 if hit["lexical_match_tier"] == 1 else 0.0)) + min(
-                1.4, math.log1p(hit["sense_count"]) * 0.35
-            )
+                pos_bonus = 3.2
+            elif role in ("noun_or_adj_after_det", "noun_after_adj") and hit["pos"] == "adj":
+                pos_bonus = 2.6
 
             prepared.append(
                 {
                     "insert_text": insert_word,
                     "display_word": insert_word,
+                    "replace_range": [c_pos, c_pos],
+                    "score_left_ctx": left_text,
                     "lemma": hit["lemma"],
+                    "base_article": f"{hit['article']} {hit['lemma']}" if hit.get("article") else None,
                     "article": hit.get("article"),
                     "pos": hit["pos"],
                     "valency": hit.get("valency"),
@@ -1079,13 +1666,26 @@ class NeuroSymbolicPrompter:
                 }
             )
 
-        lm_scores = ranker.score_candidates(left_text, [p["insert_text"] for p in prepared], right_text)
+        by_ctx: dict[str, list[str]] = {}
         for p in prepared:
-            lp = lm_scores.get(p["insert_text"], -12.0)
+            by_ctx.setdefault(p["score_left_ctx"], []).append(p["insert_text"])
+
+        lm_scores_by_ctx: dict[str, dict[str, float]] = {}
+        for ctx_s, c_list in by_ctx.items():
+            lm_scores_by_ctx[ctx_s] = ranker.score_candidates(ctx_s, list(dict.fromkeys(c_list)), right_text)
+
+        for p in prepared:
+            lp = lm_scores_by_ctx.get(p["score_left_ctx"], {}).get(p["insert_text"], -12.0)
             p["lm_logprob"] = round(lp, 3)
             p["score"] = round(lp + p["pos_bonus"] + p["lexical_bonus"], 3)
+            p.pop("score_left_ctx", None)
 
         prepared.sort(key=lambda x: x["score"], reverse=True)
+        for p in prepared:
+            dc = p.pop("_det_check", None)
+            if prev_determiner_check is None and dc is not None:
+                prev_determiner_check = dc
+        top_rr = prepared[0]["replace_range"] if prepared else [c_pos, c_pos]
 
         return {
             "mode": "english",
@@ -1093,7 +1693,8 @@ class NeuroSymbolicPrompter:
             "model": ranker.model_name,
             "device": ranker.device,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "replace_range": [c_pos, c_pos],
+            "replace_range": top_rr,
+            "prev_determiner_check": prev_determiner_check,
             "slot": {
                 "expected_role": slot["expected_role"],
                 "expected_case": exp_case,

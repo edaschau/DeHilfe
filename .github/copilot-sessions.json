@@ -11,9 +11,9 @@
     {
       "sdk_session_id": "57ec92dc-8c03-4401-bef2-be7643e326c6",
       "repository": "edaschau/DeHilfe",
-      "recorded_branch": null,
+      "recorded_branch": "main",
       "created_at": "2026-12-10T15:51:43.217Z",
-      "updated_at": "2026-12-10T16:15:00.090Z",
+      "updated_at": "2026-12-10T20:22:43.476Z",
       "checkpoint_count": 0,
       "cloud_query_table": "sessions",
       "client_name": "vscode-agent-host",
@@ -22,9 +22,10 @@
       "open_link": "agent-host-session://ahp-session/2931766a-23ef-4913-98e0-e4750bcbd326",
       "linked_commits": [
         "1236e0564798665299b3237ae49e898e1cf9aaec",
-        "647bc01a464c373f021bfd5a043556d4c81d384a"
+        "647bc01a464c373f021bfd5a043556d4c81d384a",
+        "34887c12cc4b6e50d58e0aa34ddba0af2e1a38f2"
       ],
-      "last_head_commit": "647bc01a464c373f021bfd5a043556d4c81d384a"
+      "last_head_commit": "34887c12cc4b6e50d58e0aa34ddba0af2e1a38f2"
     }
   ]
 }

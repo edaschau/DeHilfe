@@ -72,11 +72,23 @@ ARTICLE_TABLES: dict[str, dict[str, dict[str, str]]] = {
         "Dat": {"Masc": "unserem", "Fem": "unserer", "Neut": "unserem", "Plur": "unseren"},
         "Gen": {"Masc": "unseres", "Fem": "unserer", "Neut": "unseres", "Plur": "unserer"},
     },
+    "possessive_euer": {
+        "Nom": {"Masc": "euer", "Fem": "eure", "Neut": "euer", "Plur": "eure"},
+        "Acc": {"Masc": "euren", "Fem": "eure", "Neut": "euer", "Plur": "eure"},
+        "Dat": {"Masc": "eurem", "Fem": "eurer", "Neut": "eurem", "Plur": "euren"},
+        "Gen": {"Masc": "eures", "Fem": "eurer", "Neut": "eures", "Plur": "eurer"},
+    },
     "demonstrative_dieser": {
         "Nom": {"Masc": "dieser", "Fem": "diese", "Neut": "dieses", "Plur": "diese"},
         "Acc": {"Masc": "diesen", "Fem": "diese", "Neut": "dieses", "Plur": "diese"},
         "Dat": {"Masc": "diesem", "Fem": "dieser", "Neut": "diesem", "Plur": "diesen"},
         "Gen": {"Masc": "dieses", "Fem": "dieser", "Neut": "dieses", "Plur": "dieser"},
+    },
+    "universal_jeder": {
+        "Nom": {"Masc": "jeder", "Fem": "jede", "Neut": "jedes", "Plur": "alle"},
+        "Acc": {"Masc": "jeden", "Fem": "jede", "Neut": "jedes", "Plur": "alle"},
+        "Dat": {"Masc": "jedem", "Fem": "jeder", "Neut": "jedem", "Plur": "allen"},
+        "Gen": {"Masc": "jedes", "Fem": "jeder", "Neut": "jedes", "Plur": "aller"},
     },
 }
 
@@ -218,13 +230,18 @@ GENITIVE_VERBS = {
     "gedenken", "bedürfen", "entbehren", "harren",
 }
 
-DITRANSITIVE_VERBS = {
+DITRANSITIVE_DAT_FIRST_VERBS = {
     "geben", "schenken", "schicken", "senden", "zeigen", "erklären", "erzählen",
-    "bringen", "kaufen", "leihen", "empfehlen", "anbieten", "versprechen",
-    "wünschen", "schreiben", "mitteilen", "beweisen", "stehlen", "wegnehmen",
-    "übergeben", "verkaufen", "reichen", "servieren", "vorlesen", "beibringen",
-    "verbieten", "erlauben",
+    "leihen", "empfehlen", "anbieten", "versprechen", "mitteilen", "beweisen",
+    "übergeben", "reichen", "servieren", "beibringen", "verbieten", "erlauben",
 }
+
+OPTIONAL_BENEFACTIVE_ACC_VERBS = {
+    "kaufen", "verkaufen", "bringen", "schreiben", "wünschen",
+    "stehlen", "wegnehmen", "vorlesen", "kochen", "backen", "holen", "bestellen",
+}
+
+DITRANSITIVE_VERBS = DITRANSITIVE_DAT_FIRST_VERBS | OPTIONAL_BENEFACTIVE_ACC_VERBS
 
 MODAL_VERBS = {"können", "müssen", "wollen", "sollen", "dürfen", "mögen"}
 
@@ -291,6 +308,35 @@ def build_analytic_verb_tenses(verb_row: dict[str, Any]) -> dict[str, dict[str, 
     }
 
 
+DETERMINER_EN_LABELS: dict[str, str] = {
+    "definite": "the",
+    "indefinite": "a / an",
+    "negative": "no / not a",
+    "possessive_mein": "my",
+    "possessive_dein": "your (sg)",
+    "possessive_sein": "his / its",
+    "possessive_ihr": "her / their",
+    "possessive_unser": "our",
+    "possessive_euer": "your (pl)",
+    "demonstrative_dieser": "this / these",
+    "universal_jeder": "every / all",
+}
+
+
+def identify_determiner_family(surface_word: str) -> tuple[str, str] | None:
+    """Return (table_name, det_declension_kind) for any German article/possessive/demonstrative form."""
+    low = surface_word.strip().lower()
+    if not low:
+        return None
+    for table_name, case_map in ARTICLE_TABLES.items():
+        det_kind = "definite" if table_name in ("definite", "demonstrative_dieser", "universal_jeder") else "indefinite"
+        for g_map in case_map.values():
+            for form in g_map.values():
+                if form != "—" and form.lower() == low:
+                    return table_name, det_kind
+    return None
+
+
 def resolve_determiner_candidates(
     case: str,
     gender_or_plur: str | None = None,
@@ -301,18 +347,6 @@ def resolve_determiner_candidates(
     seen: set[tuple[str, str, str]] = set()
     targets = [gender_or_plur] if gender_or_plur in GENDERS_AND_PLUR else list(GENDERS_AND_PLUR)
     pfx = prefix.lower()
-
-    en_labels = {
-        "definite": "the",
-        "indefinite": "a / an",
-        "negative": "no / not a",
-        "possessive_mein": "my",
-        "possessive_dein": "your (sg)",
-        "possessive_sein": "his / its",
-        "possessive_ihr": "her / their",
-        "possessive_unser": "our",
-        "demonstrative_dieser": "this / these",
-    }
 
     for table_name, case_map in ARTICLE_TABLES.items():
         row = case_map.get(case, {})
@@ -334,7 +368,7 @@ def resolve_determiner_candidates(
                     "case": case,
                     "gender": g,
                     "paradigm_type": table_name,
-                    "gloss_en": f"{en_labels.get(table_name, 'determiner')} ({CASE_LABELS_DE.get(case, case)} · {g})",
+                    "gloss_en": f"{DETERMINER_EN_LABELS.get(table_name, 'determiner')} ({CASE_LABELS_DE.get(case, case)} · {g})",
                 }
             )
     return results
