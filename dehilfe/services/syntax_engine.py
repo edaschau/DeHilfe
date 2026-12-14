@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from dehilfe.services.text_utils import ResultCache
+
 import spacy
 import stanza
 import torch
@@ -470,11 +472,13 @@ class DualSyntaxService:
     def __init__(self) -> None:
         self.spacy_engine = SpacyValencyEngine()
         self.stanza_engine = StanzaValencyEngine()
+        self._cache = ResultCache(256)
 
     def analyze(self, text: str, engine: str = "spacy_valency") -> dict[str, Any]:
+        # The same sentence is parsed repeatedly (live typing, rewrite candidates, verification) -> cache
         if engine == "stanza_valency":
-            return self.stanza_engine.analyze(text)
-        return self.spacy_engine.analyze(text)
+            return self._cache.get_or_compute((engine, text), lambda: self.stanza_engine.analyze(text))
+        return self._cache.get_or_compute(("spacy_valency", text), lambda: self.spacy_engine.analyze(text))
 
     def compare(self, text: str) -> dict[str, Any]:
         spacy_res = self.spacy_engine.analyze(text)

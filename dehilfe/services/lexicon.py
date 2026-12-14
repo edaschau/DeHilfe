@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "lexicon.db"
 
 FTS_TOKEN_RE = re.compile(r"[a-zA-Z0-9äöüÄÖÜß]+")
+_EN_WORD_RE = re.compile(r"[a-z]{2,}")
+_DE_WORD_RE = re.compile(r"[a-zäöüß]+")
+_DE_FUNCTION_WORDS = frozenset(
+    {"der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "eines", "ich", "du", "er",
+     "sie", "es", "wir", "ihr", "mich", "dich", "sich", "nicht", "zu", "man", "und", "oder", "etwas", "jemand"}
+)
 
 # Everyday A1-B1 German core vocabulary prioritized so rare literary multi-sense words never crowd out common learner words
 B1_CORE_LEMMAS = {
@@ -288,20 +295,7 @@ class LexiconService:
             # Enrich all matched lexemes with all English senses + target inflection helpers
             items = list(results.values())[: limit * 2]
             for item in items:
-                lid = item["lexeme_id"]
-                s_rows = conn.execute(
-                    "SELECT gloss_en FROM senses WHERE lexeme_id = ? ORDER BY sense_idx ASC LIMIT 4",
-                    (lid,),
-                ).fetchall()
-                item["all_glosses"] = [sr["gloss_en"] for sr in s_rows]
-                if item["pos"] == "noun":
-                    np = conn.execute("SELECT * FROM noun_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
-                    if np:
-                        item["noun_forms"] = dict(np)
-                elif item["pos"] == "verb":
-                    vp = conn.execute("SELECT * FROM verb_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
-                    if vp:
-                        item["verb_forms"] = dict(vp)
+                self._enrich_item(conn, item)
 
         items.sort(
             key=lambda x: (
@@ -312,6 +306,98 @@ class LexiconService:
             )
         )
         return items[:limit]
+
+    def _enrich_item(self, conn: sqlite3.Connection, item: dict[str, Any]) -> None:
+        """Attach all English glosses and the noun/verb paradigm needed to inflect a matched lexeme."""
+        lid = item["lexeme_id"]
+        s_rows = conn.execute(
+            "SELECT gloss_en FROM senses WHERE lexeme_id = ? ORDER BY sense_idx ASC LIMIT 4",
+            (lid,),
+        ).fetchall()
+        item["all_glosses"] = [sr["gloss_en"] for sr in s_rows]
+        if item["pos"] == "noun":
+            np = conn.execute("SELECT * FROM noun_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+            if np:
+                item["noun_forms"] = dict(np)
+        elif item["pos"] == "verb":
+            vp = conn.execute("SELECT * FROM verb_paradigms WHERE lexeme_id = ?", (lid,)).fetchone()
+            if vp:
+                item["verb_forms"] = dict(vp)
+
+    def hydrate_lexemes(self, lexeme_ids: list[int], tier: int = 2) -> dict[int, dict[str, Any]]:
+        """search_english-style hit records for lexemes found by a non-lexical source (MT, embeddings)."""
+        out: dict[int, dict[str, Any]] = {}
+        with self._connect() as conn:
+            for lid in lexeme_ids:
+                row = conn.execute(
+                    "SELECT id, lemma, pos, gender, article, valency, auxiliary, separable, sense_count, primary_gloss "
+                    "FROM lexemes WHERE id = ?",
+                    (lid,),
+                ).fetchone()
+                if row is None:
+                    continue
+                sense = conn.execute(
+                    "SELECT sense_idx, headword_en, gloss_en, grammar_note FROM senses "
+                    "WHERE lexeme_id = ? ORDER BY sense_idx ASC LIMIT 1",
+                    (lid,),
+                ).fetchone()
+                gloss = (sense["gloss_en"] if sense else row["primary_gloss"]) or ""
+                item: dict[str, Any] = {
+                    "lexeme_id": int(row["id"]),
+                    "lemma": row["lemma"],
+                    "pos": row["pos"],
+                    "gender": row["gender"],
+                    "article": row["article"],
+                    "valency": row["valency"],
+                    "auxiliary": row["auxiliary"],
+                    "separable": bool(row["separable"]),
+                    "sense_count": int(row["sense_count"]),
+                    "sense_idx": int(sense["sense_idx"]) if sense else 0,
+                    "headword_en": (sense["headword_en"] if sense else gloss) or "",
+                    "gloss_en": gloss,
+                    "primary_gloss": row["primary_gloss"],
+                    "grammar_note": sense["grammar_note"] if sense else None,
+                    "lexical_match_tier": tier,
+                }
+                self._enrich_item(conn, item)
+                out[lid] = item
+        return out
+
+    def lexeme_id_for_german(self, text: str) -> int | None:
+        """Lexeme of a German phrase or inflected form: first content word, lemma match before surface forms."""
+        words = _DE_WORD_RE.findall(re.sub(r"^\s*zu\s+", "", text.strip().lower()))
+        with self._connect() as conn:
+            for word in words:
+                if word in _DE_FUNCTION_WORDS:
+                    continue
+                row = conn.execute(
+                    "SELECT id FROM lexemes WHERE lemma_lower = ? ORDER BY sense_count DESC LIMIT 1", (word,)
+                ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        "SELECT l.id FROM surface_forms s JOIN lexemes l ON l.id = s.lexeme_id "
+                        "WHERE s.form_lower = ? ORDER BY l.sense_count DESC LIMIT 1",
+                        (word,),
+                    ).fetchone()
+                if row is not None:
+                    return int(row["id"])
+        return None
+
+    def english_word_counts(self) -> Counter:
+        """Word frequencies of the English headwords and glosses (the vocabulary for typo correction)."""
+        counts: Counter = Counter()
+        with self._connect() as conn:
+            for hw, gl in conn.execute("SELECT headword_en, gloss_en FROM senses"):
+                counts.update(_EN_WORD_RE.findall(f"{hw} {gl}".lower()))
+        return counts
+
+    def lexeme_embedding_rows(self) -> list[tuple[int, str, str, str]]:
+        """(id, lemma, pos, English gloss) for every lexeme in id order (rows of the embedding index)."""
+        with self._connect() as conn:
+            return [
+                (int(r[0]), r[1], r[2], r[3] or "")
+                for r in conn.execute("SELECT id, lemma, pos, primary_gloss FROM lexemes ORDER BY id")
+            ]
 
     def inflect_lexeme_for_slot(
         self,

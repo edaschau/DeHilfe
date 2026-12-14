@@ -820,3 +820,244 @@ kbd {
   padding: 8px;
   font-size: 0.79rem;
 }
+
+/* Collapsible practice-texts side panel */
+.practice-drawer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 380px;
+  z-index: 60;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  transform: translateX(-100%);
+  transition: transform 0.2s ease;
+}
+
+.practice-drawer.open {
+  transform: translateX(0);
+}
+
+.practice-toggle {
+  position: absolute;
+  top: 120px;
+  left: 100%;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-left: none;
+  border-radius: 0 8px 8px 0;
+  padding: 10px 8px;
+  cursor: pointer;
+  font-size: 0.78rem;
+  writing-mode: vertical-rl;
+}
+
+.practice-toggle:hover {
+  border-color: var(--accent);
+}
+
+.practice-body {
+  height: 100%;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.practice-select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.practice-text {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.6;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.practice-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.practice-actions #practiceHintsBtn {
+  margin-right: auto;
+}
+
+.practice-hints {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.practice-hints li + li {
+  margin-top: 4px;
+}
+
+@media (min-width: 1500px) {
+  body.practice-open {
+    padding-left: 380px;
+  }
+}
+
+/* LanguageTool corrections inside the suggestion dropdown */
+.suggest-item.lt-fix {
+  border-left: 3px solid var(--amber);
+}
+
+.suggest-item.lt-fix .sug-word {
+  color: var(--amber);
+}
+
+/* Alt+R rewrite options (Grammarly / DeepL Write style) */
+.rewrite-popup {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  top: 100%;
+  z-index: 40;
+  margin-top: 6px;
+  background: var(--surface);
+  border: 1px solid var(--cyan);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+.rewrite-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.rewrite-chip {
+  background: var(--cyan);
+  color: #04222a;
+  font-weight: 700;
+  font-size: 0.7rem;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.rewrite-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 340px;
+  overflow-y: auto;
+}
+
+.rewrite-item {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.rewrite-item.active,
+.rewrite-item:hover {
+  background: #1b2a42;
+}
+
+.rewrite-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 0.72rem;
+}
+
+.rewrite-label {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px 7px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rewrite-label.rules {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.rewrite-ok {
+  color: var(--green);
+}
+
+.rewrite-warn {
+  color: var(--amber);
+}
+
+.rewrite-sim,
+.rewrite-note {
+  color: var(--muted);
+}
+
+.rewrite-text {
+  font-size: 0.95rem;
+  line-height: 1.55;
+}
+
+.df-insert {
+  background: rgba(16, 185, 129, 0.2);
+  color: #7ee2b8;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.df-delete {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f19a9a;
+  text-decoration: line-through;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.rewrite-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 6px 12px;
+  font-size: 0.72rem;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+
+.rewrite-model {
+  margin-left: auto;
+}
+
+.rewrite-empty {
+  padding: 14px 12px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.df-delete + .df-insert {
+  margin-left: 4px;
+}
+
+/* Ctrl+E ranker selector inside the English lookup popup */
+.en-ranker-select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 0.78rem;
+}

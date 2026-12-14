@@ -4,6 +4,7 @@ Exposes low-latency endpoints for:
   - /api/analyze       : LanguageTool grammar check + Case/Constituent syntax parsing (spaCy or Stanza)
   - /api/prompt        : Live Neuro-Symbolic German prompting & Tab-mode English->German context ranking
   - /api/paradigm      : Full noun/verb/adjective/article/preposition paradigm tables
+  - /api/rewrite       : Grammarly/DeepL-Write-style verified rewrite options for the active sentence
   - /api/compare       : Side-by-side empirical comparison of spaCy vs Stanza and Qwen2.5-0.5B vs German BERT
 """
 
@@ -18,9 +19,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from dehilfe.services.case_transformer import CaseTransformerService
+from dehilfe.services.case_transformer import CaseTransformerService, _find_active_sentence_span
+from dehilfe.services.english_matcher import EnglishMatcher
 from dehilfe.services.grammar_checker import GrammarCheckerService
 from dehilfe.services.lexicon import LexiconService
+from dehilfe.services.llm import InstructLLM
 from dehilfe.services.paradigms import (
     ARTICLE_TABLES,
     CASE_LABELS_DE,
@@ -34,6 +37,8 @@ from dehilfe.services.paradigms import (
     inflect_adjective,
 )
 from dehilfe.services.prompter import DETERMINER_LOOKUP, NeuroSymbolicPrompter
+from dehilfe.services.rewriter import SentenceRewriteService
+from dehilfe.services.text_utils import IO_POOL
 from dehilfe.services.syntax_engine import DualSyntaxService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -63,6 +68,12 @@ class TransformCaseRequest(BaseModel):
     syntax_engine: str = Field(default="spacy_valency")
 
 
+class RewriteRequest(BaseModel):
+    text: str = Field(default="")
+    cursor_pos: int = Field(default=0)
+    max_options: int = Field(default=6, ge=1, le=10)
+
+
 class CompareRequest(BaseModel):
     text: str = Field(default="")
     cursor_pos: int | None = Field(default=None)
@@ -75,8 +86,30 @@ class AppState:
         self.lexicon = LexiconService()
         self.grammar = GrammarCheckerService()
         self.syntax = DualSyntaxService()
-        self.prompter = NeuroSymbolicPrompter(self.lexicon)
-        self.case_transformer = CaseTransformerService(self.lexicon, self.syntax, self.prompter)
+        self.english_matcher = EnglishMatcher(self.lexicon)
+        self.prompter = NeuroSymbolicPrompter(self.lexicon, english_matcher=self.english_matcher)
+        self.llm = InstructLLM()
+        # LLM candidates are judged by LanguageTool only: the valency check relies on the spaCy parse, which
+        # mislabels fronted/passive objects (e.g. 'Dem Studenten wird das Buch gezeigt') as subjects.
+        self.case_transformer = CaseTransformerService(
+            self.lexicon, self.syntax, self.prompter, llm=self.llm, issue_checker=self.lt_issues_for_text
+        )
+        self.rewriter = SentenceRewriteService(
+            self.llm, fix_checker=self.issues_for_text, quality_checker=self.lt_issues_for_text
+        )
+
+    def lt_issues_for_text(self, text: str) -> list[dict[str, Any]]:
+        return list(self.grammar.check(text)["matches"])
+
+    def issues_for_text(self, text: str) -> list[dict[str, Any]]:
+        """LanguageTool + valency/determiner issues for `text` (same merge as /api/analyze)."""
+        lt_future = IO_POOL.submit(self.grammar.check, text)  # LanguageTool (HTTP) overlaps with the parse
+        syntax_res = self.syntax.analyze(text, engine="spacy_valency")
+        _, valency_issues = _verify_all_determiner_agreements(text, syntax_res["tokens"], self.lexicon)
+        matches = list(lt_future.result()["matches"])
+        existing = {(m["offset"], m["end"]) for m in matches}
+        matches.extend(vi for vi in valency_issues if (vi["offset"], vi["end"]) not in existing)
+        return sorted(matches, key=lambda m: m["offset"])
 
 
 state: AppState | None = None
@@ -92,6 +125,7 @@ def get_state() -> AppState:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     s = get_state()
+    s.english_matcher.warmup_async()
     yield
     s.grammar.close()
 
@@ -119,6 +153,7 @@ def health() -> dict[str, Any]:
         "syntax_engines": ["spacy_valency", "stanza_valency"],
         "prompt_models": ["qwen2.5-0.5b", "german-bert"],
         "device": s.prompter.qwen_ranker.device,
+        "english_index": s.english_matcher.index.status,
     }
 
 
@@ -358,11 +393,12 @@ def _verify_all_determiner_agreements(
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest) -> dict[str, Any]:
     s = get_state()
+    lt_future = IO_POOL.submit(s.grammar.check, req.text) if req.check_grammar else None
     syntax_res = s.syntax.analyze(req.text, engine=req.syntax_engine)
     det_checks, valency_issues = _verify_all_determiner_agreements(req.text, syntax_res["tokens"], s.lexicon)
 
-    if req.check_grammar:
-        grammar_res = s.grammar.check(req.text)
+    if lt_future is not None:
+        grammar_res = lt_future.result()
         existing_spans = {(m["offset"], m["end"]) for m in grammar_res["matches"]}
         for vi in valency_issues:
             if (vi["offset"], vi["end"]) not in existing_spans:
@@ -389,6 +425,17 @@ def transform_case(req: TransformCaseRequest) -> dict[str, Any]:
         model=req.model,
         syntax_engine=req.syntax_engine,
     )
+
+
+@app.post("/api/rewrite")
+def rewrite(req: RewriteRequest) -> dict[str, Any]:
+    s = get_state()
+    start, end, segment = _find_active_sentence_span(req.text, req.cursor_pos)
+    lead = len(segment) - len(segment.lstrip())
+    trail = len(segment) - len(segment.rstrip())
+    result = s.rewriter.rewrite(segment.strip(), max_options=req.max_options)
+    result["sentence_span"] = [start + lead, end - trail]
+    return result
 
 
 @app.post("/api/prompt")

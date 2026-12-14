@@ -53,9 +53,36 @@
       {
         "id": "Qwen/Qwen2.5-1.5B-Instruct",
         "license": "Apache-2.0",
-        "role": "instruct_case_rewriter"
+        "role": "instruct_case_rewriter",
+        "note": "Fallback rewriter when the 4-bit Qwen3-4B model is unavailable (no CUDA/bitsandbytes or too little VRAM)."
+      },
+      {
+        "id": "Qwen/Qwen3-4B-Instruct-2507",
+        "license": "Apache-2.0",
+        "role": "instruct_rewriter_4bit",
+        "note": "Preferred sentence rewriter / case adapter; loaded as 4-bit NF4 (~3 GB VRAM) via bitsandbytes."
+      },
+      {
+        "id": "intfloat/multilingual-e5-small",
+        "license": "MIT",
+        "role": "sentence_embedding",
+        "note": "English lookup (Ctrl+E): cross-lingual EN<->DE embeddings; index cached in .cache/english_match/."
+      },
+      {
+        "id": "Helsinki-NLP/opus-mt-en-de",
+        "license": "CC-BY-4.0",
+        "role": "seq2seq_fast_mt",
+        "note": "English lookup (Ctrl+E): fast EN->DE translation (Marian, 75M parameters) for n-best candidates."
       }
     ],
+    "ollama": {
+      "version": "v0.40.22",
+      "url": "https://github.com/ollama/ollama/releases/download/v0.40.22/ollama-linux-amd64.tar.zst",
+      "license": "MIT",
+      "model": "qwen3:4b-instruct-2507-q4_K_M",
+      "model_license": "Apache-2.0",
+      "note": "Fast llama.cpp inference (~2.5 GB VRAM, parallel slots) for sentence rewrites; DeHilfe starts its own private server on port 11435 and falls back to Hugging Face transformers if Ollama is unavailable."
+    },
     "languagetool_lang": "de-DE"
   },
   "lfs_project_assets": [

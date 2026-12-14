@@ -4,39 +4,28 @@ Powered by:
   1. Symbolic Constituent Extractor & Declension Engine (exact 4-case inflection across
      Determiner/Possessive + Weak/Mixed/Strong Adjectives + Strong/Weak/Plural Noun or Pronoun)
   2. Contextual Case Fit Scorer (`Qwen2.5-0.5B` / `German BERT` on GPU)
-  3. Batched GPU `Qwen/Qwen2.5-1.5B-Instruct` Whole-Sentence Case Rewriter (adapts verb/voice/preposition
-     so the entire German sentence becomes grammatical with the constituent in the chosen case).
+  3. Local instruct LLM (`dehilfe.services.llm.InstructLLM`: Qwen3-4B-Instruct 4-bit, or Qwen2.5-1.5B fallback)
+     Whole-Sentence Case Rewriter. It keeps the sentence's meaning and only adapts verb/voice/preposition so the
+     whole sentence is grammatical with the constituent in the chosen case. Every candidate is verified
+     (target case via the parser, no new grammar issues, content words preserved); if nothing passes, the plain
+     constituent substitution is returned and flagged instead of an invented, unrelated sentence.
 """
 
 from __future__ import annotations
 
 import math
-import os
 import re
-import threading
 import time
-from pathlib import Path
-from typing import Any
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
-HF_CACHE_DIR = REPO_ROOT / ".cache" / "huggingface"
-HF_HUB_CACHE = HF_CACHE_DIR / "hub"
-os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
-
-import torch  # noqa: E402
-from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
+from typing import Any, Callable
 
 from dehilfe.services.lexicon import LexiconService  # noqa: E402
+from dehilfe.services.llm import InstructLLM  # noqa: E402
+from dehilfe.services.text_utils import CHECK_POOL, content_overlap, noun_overlap  # noqa: E402
 from dehilfe.services.paradigms import (  # noqa: E402
     ARTICLE_TABLES,
     CASE_LABELS_DE,
     CASES,
-    CONTRACTIONS,
-    COPULA_VERBS,
-    DATIVE_VERBS,
-    DITRANSITIVE_VERBS,
     GENDER_ARTICLES,
-    GENITIVE_VERBS,
     PREPOSITION_VALENCY,
     PRONOUN_PARADIGMS,
     identify_determiner_family,
@@ -44,6 +33,8 @@ from dehilfe.services.paradigms import (  # noqa: E402
 )
 from dehilfe.services.syntax_engine import DualSyntaxService  # noqa: E402
 
+JUDGE_MIN_PROB = 0.5
+JUDGE_SUBSTITUTION_PROB = 0.85  # plain substitutions must convince the judge more strongly
 SENT_BOUNDARY_RE = re.compile(r"[^.!?\n]+[.!?]?")
 
 
@@ -80,191 +71,110 @@ def _match_pronoun_paradigm(word: str, is_sentence_start: bool) -> dict[str, str
     return None
 
 
+_LOWER_DETERMINERS = {
+    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "eines",
+    "kein", "keine", "keinen", "keinem", "keines", "mein", "meine", "meinen", "meinem", "meines",
+    "dein", "deine", "deinen", "deinem", "deines", "sein", "seine", "seinen", "seinem", "seines",
+    "ihr", "ihre", "ihren", "ihrem", "ihres", "unser", "unsere", "unseren", "unserem", "unseres",
+    "dieser", "diese", "dieses", "diesen", "diesem", "jeder", "jede", "jedes", "jeden", "jedem",
+    "ich", "mich", "mir", "meiner", "du", "dich", "dir", "deiner", "er", "ihn", "ihm", "seiner",
+    "sie", "ihnen", "ihrer", "es", "wir", "uns", "euch", "euer", "wer", "wen", "wem", "wessen",
+}
+
+
+def _lower_first_if_determiner(np_text: str) -> str:
+    first = np_text.split()[0].lower() if np_text.split() else ""
+    return (np_text[0].lower() + np_text[1:]) if first in _LOWER_DETERMINERS and np_text else np_text
+
+
+_CASE_SYSTEM_PROMPT = (
+    "Du bist ein präziser Assistent für deutsche Grammatik. Du bekommst einen Satz und einen Ausdruck darin. "
+    "Schreibe den Satz so um, dass der Ausdruck in der gewünschten Form und im gewünschten Kasus vorkommt. "
+    "STRENGE REGELN: 1) Die Bedeutung des Satzes bleibt gleich. 2) Behalte alle anderen Wörter, Personen und Dinge bei; "
+    "erfinde nichts Neues und ersetze keine Nomen. 3) Ändere nur, was für die Grammatik nötig ist: das Verb "
+    "(z. B. durch ein bedeutungsgleiches Verb mit anderem Kasus), das Passiv oder eine Präposition. "
+    "4) Der gesamte Satz muss grammatisch korrekt sein. 5) Gib NUR den einen umgeschriebenen Satz aus."
+)
+
+# One worked example per target case (meaning-preserving restructuring)
+_CASE_SHOTS: dict[str, tuple[str, str, str, str]] = {
+    "Nom": ("Die Katze beobachtet den kleinen Vogel.", "den kleinen Vogel", "der kleine Vogel",
+            "Der kleine Vogel wird von der Katze beobachtet."),
+    "Acc": ("Der Lehrer hilft dem neuen Schüler.", "dem neuen Schüler", "den neuen Schüler",
+            "Der Lehrer unterstützt den neuen Schüler."),
+    "Dat": ("Wir besuchen den alten Freund.", "den alten Freund", "dem alten Freund",
+            "Wir statten dem alten Freund einen Besuch ab."),
+    "Gen": ("Die Kinder bleiben bei dem schlechten Wetter zu Hause.", "dem schlechten Wetter",
+            "des schlechten Wetters", "Die Kinder bleiben wegen des schlechten Wetters zu Hause."),
+}
+
+_CASE_HINTS = {
+    "Nom": "Der Ausdruck wird Subjekt des Satzes (z. B. durch Passiv oder einen passenden Aktivsatz).",
+    "Acc": "Der Ausdruck wird direktes Objekt eines Akkusativ-Verbs oder steht nach einer Akkusativ-Präposition.",
+    "Dat": "Der Ausdruck steht nach einem Dativ-Verb oder einer Dativ-Präposition (mit, bei, zu, nach, von, aus).",
+    "Gen": "Der Ausdruck steht nach einer Genitiv-Präposition (wegen, trotz, während, statt) oder als Genitivattribut.",
+}
+
+
+def _case_user_message(sentence: str, current_np: str, target_np_mid: str, case: str) -> str:
+    return (
+        f"Satz: {sentence.strip()}\n"
+        f"Ausdruck im Satz: »{current_np}«\n"
+        f"Gewünschte Form: »{target_np_mid}« ({CASE_LABELS_DE[case]})\n"
+        f"Hinweis: {_CASE_HINTS[case]}\n"
+        "Umgeschriebener Satz:"
+    )
+
+
 class InstructSentenceRewriter:
-    """Small GPU Instruction-Tuned LM (`Qwen/Qwen2.5-1.5B-Instruct`, Apache-2.0) for whole-sentence case adaptation."""
+    """Whole-sentence case adaptation with the shared local instruct LLM."""
 
-    hf_id = "Qwen/Qwen2.5-1.5B-Instruct"
+    def __init__(self, llm: InstructLLM) -> None:
+        self.llm = llm
 
-    def __init__(self) -> None:
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.dtype = torch.float16 if self.device == "cuda" else torch.float32
-        self._tokenizer: Any = None
-        self._model: Any = None
-        self._lock = threading.Lock()
-
-    def _ensure_loaded(self) -> None:
-        if self._model is not None:
-            return
-        with self._lock:
-            if self._model is not None:
-                return
-            HF_HUB_CACHE.mkdir(parents=True, exist_ok=True)
-            # Check free GPU VRAM before placing 1.5B (~3.1 GB FP16) on CUDA so we never starve live typing rankers
-            target_device = self.device
-            target_dtype = self.dtype
-            if target_device == "cuda":
-                try:
-                    free_bytes, _total_bytes = torch.cuda.mem_get_info()
-                    if free_bytes < int(3.4 * 1024**3):
-                        target_device = "cpu"
-                        target_dtype = torch.float32
-                except Exception:
-                    pass
-
-            def _load_pair(local_only: bool):
-                t = AutoTokenizer.from_pretrained(
-                    self.hf_id,
-                    cache_dir=str(HF_HUB_CACHE),
-                    local_files_only=local_only,
-                    padding_side="left",
-                )
-                m = AutoModelForCausalLM.from_pretrained(
-                    self.hf_id,
-                    cache_dir=str(HF_HUB_CACHE),
-                    local_files_only=local_only,
-                    dtype=target_dtype,
-                    low_cpu_mem_usage=True,
-                )
-                return t, m
-
-            try:
-                tok, mdl = _load_pair(local_only=True)
-            except Exception:
-                tok, mdl = _load_pair(local_only=False)
-
-            try:
-                mdl = mdl.to(target_device)
-            except torch.OutOfMemoryError:
-                torch.cuda.empty_cache()
-                target_device = "cpu"
-                target_dtype = torch.float32
-                mdl = mdl.to(dtype=torch.float32, device="cpu")
-
-            if tok.pad_token is None:
-                tok.pad_token = tok.eos_token
-            mdl.eval()
-            self.device = target_device
-            self.dtype = target_dtype
-            self._tokenizer = tok
-            self._model = mdl
+    @property
+    def hf_id(self) -> str:
+        return self.llm.model_id or ""
 
     def rewrite_batch(
         self,
         original_sentence: str,
+        current_np: str,
         constituent_forms: dict[str, str],
-        optimal_case: str,
-        patched_original_for_optimal: str,
-    ) -> dict[str, str]:
-        """Generate whole-sentence German adaptations for all 4 cases in one parallel GPU batch."""
-        self._ensure_loaded()
-
-        results: dict[str, str] = {}
-        cases_to_generate: list[str] = []
-        prompts: list[str] = []
-
-        case_hints = {
-            "Nom": (
-                "als Subjekt im Nominativ! Mache den Ausdruck zum grammatischen Subjekt des Satzes "
-                "(z. B. durch Vorgangspassiv mit 'wird/werden ... + Partizip II' oder einen passenden Aktivsatz)."
-            ),
-            "Acc": (
-                "als direktes Objekt im Akkusativ! Verwende ein transitives Akkusativ-Verb "
-                "(z. B. sehen, kaufen, besuchen, suchen, beobachten) oder eine Akkusativ-Präposition (für, ohne, durch)."
-            ),
-            "Dat": (
-                "im Dativ! WICHTIG: Behalte KEIN reines Akkusativ-Verb (wie 'sehen', 'kaufen', 'haben') ohne Präposition bei! "
-                "Ersetze das Verb durch ein echtes Dativ-Verb (z. B. helfen, folgen, begegnen, danken, zuhören, gefallen) "
-                "ODER füge eine Dativ-Präposition (mit, bei, zu) vor dem Ausdruck ein!"
-            ),
-            "Gen": (
-                "im Genitiv! Verwende eine Genitiv-Präposition (wegen, trotz, während) vor dem Ausdruck "
-                "ODER binde ihn als Genitivattribut an ein Nomen an!"
-            ),
-        }
-
-        for c in CASES:
-            if c == optimal_case:
-                results[c] = patched_original_for_optimal
-                continue
-            target_np = constituent_forms[c]
-            target_np_mid = (
-                target_np[0].lower() + target_np[1:]
-                if c != "Nom" and len(target_np) > 1 and target_np.split()[0].lower() in {
-                    "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "eines",
-                    "mein", "meine", "meinen", "meinem", "meines", "dein", "sein", "ihr", "unser", "kein",
-                    "dieser", "diese", "dieses", "diesen", "diesem", "er", "ihn", "ihm", "seiner",
-                    "ich", "mich", "mir", "meiner", "du", "dich", "dir", "wir", "uns", "sie", "ihnen",
-                }
-                else target_np
-            )
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Du bist ein präziser deutscher Grammatik-Assistent. "
-                        "Schreibe den gegebenen deutschen Satz minimal um, sodass der angegebene Ausdruck exakt "
-                        "im gewünschten Kasus vorkommt und der gesamte Satz grammatisch korrekt und natürlich klingt. "
-                        "Gib NUR den einen umgeschriebenen deutschen Satz ohne Erklärung aus."
-                    ),
-                },
+        cases: list[str],
+        temperature: float = 0.0,
+        samples: int = 1,
+    ) -> dict[str, list[str]]:
+        """One parallel LLM batch: `samples` candidate sentences per requested target case."""
+        keys: list[str] = []
+        conversations: list[list[dict[str, str]]] = []
+        for c in cases:
+            ex_sent, ex_cur, ex_target, ex_out = _CASE_SHOTS[c]
+            conv = [
+                {"role": "system", "content": _CASE_SYSTEM_PROMPT},
+                {"role": "user", "content": _case_user_message(ex_sent, ex_cur, ex_target, c)},
+                {"role": "assistant", "content": ex_out},
                 {
                     "role": "user",
-                    "content": (
-                        f"Originalsatz: {original_sentence.strip()}\n"
-                        f"Ziel-Kasus: {CASE_LABELS_DE[c]} ({case_hints[c]})\n"
-                        f"Pflicht-Ausdruck im Satz: »{target_np_mid}«\n"
-                        "Umgeschriebener Satz:"
+                    "content": _case_user_message(
+                        original_sentence, current_np, _lower_first_if_determiner(constituent_forms[c]), c
                     ),
                 },
             ]
-            rendered = self._tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            cases_to_generate.append(c)
-            prompts.append(rendered)
-
-        if prompts:
-            with torch.inference_mode():
-                enc = self._tokenizer(prompts, return_tensors="pt", padding=True).to(self.device)
-                gen_ids = self._model.generate(
-                    **enc,
-                    max_new_tokens=38,
-                    do_sample=False,
-                    pad_token_id=int(self._tokenizer.pad_token_id or self._tokenizer.eos_token_id),
-                )
-            in_len = enc["input_ids"].shape[1]
-            for idx, c in enumerate(cases_to_generate):
-                out_tokens = gen_ids[idx, in_len:]
-                raw_out = self._tokenizer.decode(out_tokens, skip_special_tokens=True).strip()
-                first_line = raw_out.splitlines()[0].strip().strip("»«\"' ")
-                # Keep only first sentence if model emitted more than one
-                m_sent = SENT_BOUNDARY_RE.search(first_line)
-                cleaned = m_sent.group(0).strip() if m_sent else first_line
-                results[c] = (cleaned[0].upper() + cleaned[1:]) if cleaned else ""
-
+            for _ in range(samples):
+                keys.append(c)
+                conversations.append(conv)
+        raws = self.llm.chat_batch(conversations, max_new_tokens=60, temperature=temperature)
+        results: dict[str, list[str]] = {c: [] for c in cases}
+        for c, raw in zip(keys, raws):
+            lines = [ln.strip().strip("»«\"' ") for ln in raw.splitlines() if ln.strip()]
+            first_line = lines[0] if lines else ""
+            m_sent = SENT_BOUNDARY_RE.search(first_line)
+            cleaned = m_sent.group(0).strip() if m_sent else first_line
+            cleaned = (cleaned[0].upper() + cleaned[1:]) if cleaned else ""
+            if cleaned and cleaned not in results[c]:
+                results[c].append(cleaned)
         return results
-
-    @staticmethod
-    def _symbolic_sentence_fallback(case: str, target_np: str) -> str:
-        np_mid = (
-            target_np[0].lower() + target_np[1:]
-            if target_np and target_np.split()[0].lower() in {
-                "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "eines",
-                "mein", "meine", "meinen", "meinem", "meines", "ich", "mich", "mir", "du", "dich", "dir",
-                "er", "ihn", "ihm", "sie", "ihr", "wir", "uns",
-            }
-            else target_np
-        )
-        np_cap = target_np[0].upper() + target_np[1:] if target_np else target_np
-        if case == "Nom":
-            return f"{np_cap} steht hier im Mittelpunkt."
-        if case == "Acc":
-            return f"Wir sehen {np_mid} heute."
-        if case == "Dat":
-            return f"Wir helfen {np_mid} gerne."
-        return f"Wegen {np_mid} ändert sich der Plan."
 
 
 class CaseTransformerService:
@@ -275,11 +185,16 @@ class CaseTransformerService:
         lexicon: LexiconService,
         syntax: DualSyntaxService,
         prompter: Any,
+        llm: InstructLLM | None = None,
+        issue_checker: Callable[[str], list[dict[str, Any]]] | None = None,
     ) -> None:
         self.lexicon = lexicon
         self.syntax = syntax
         self.prompter = prompter
-        self.rewriter = InstructSentenceRewriter()
+        self.llm = llm or InstructLLM()
+        self.rewriter = InstructSentenceRewriter(self.llm)
+        # callable(text) -> merged LanguageTool + valency issues (injected by the app)
+        self.issue_checker = issue_checker
 
     def extract_constituents(self, text: str, cursor_pos: int, syntax_engine: str = "spacy_valency") -> dict[str, Any]:
         sent_start, sent_end, sent_text = _find_active_sentence_span(text, cursor_pos)
@@ -402,134 +317,135 @@ class CaseTransformerService:
             "active_index": active_idx,
         }
 
-    def _is_rewrite_grammatically_valid(self, sentence: str, target_case: str, target_np: str) -> bool:
-        """Verify with spaCy + valency rules that `sentence` actually uses `target_np` grammatically in `target_case`."""
-        if not sentence or len(sentence.strip()) < 4:
+    def _is_rewrite_valid(
+        self,
+        candidate: str,
+        original: str,
+        target_case: str,
+        target_np: str,
+        same_form_cases: set[str],
+        original_issue_count: int,
+        require_nominative: bool = False,
+        check_roles: bool = False,
+    ) -> bool:
+        """A rewrite is accepted only if it keeps the meaning, shows `target_np` in `target_case` and adds no issues."""
+        if not candidate or len(candidate.strip()) < 4:
             return False
-        low_sent = sentence.lower()
-        low_np = target_np.lower()
-        idx = low_sent.find(low_np)
+        idx = candidate.lower().find(target_np.lower())
         if idx < 0:
             return False
-        end_idx = idx + len(target_np)
+        # Meaning guard: every noun of the original must survive; verbs/prepositions may change
+        if content_overlap(original, candidate) < 0.5 or noun_overlap(original, candidate) < 1.0:
+            return False
 
-        parsed = self.syntax.analyze(sentence, engine="spacy_valency")["tokens"]
+        end_idx = idx + len(target_np)
+        parsed = self.syntax.analyze(candidate, engine="spacy_valency")["tokens"]
         span_toks = [t for t in parsed if t["start"] >= idx and t["end"] <= end_idx]
         if not span_toks:
             return False
-
-        head_tok = span_toks[-1]
-        detected_case = head_tok.get("gram_case") or span_toks[0].get("gram_case")
-        if detected_case != target_case:
+        detected = span_toks[-1].get("gram_case") or span_toks[0].get("gram_case")
+        # Syncretic forms (e.g. neuter Nom = Akk, feminine Dat = Gen) cannot be told apart by the surface form
+        if detected != target_case and detected not in same_form_cases:
+            return False
+        if check_roles:
+            # Plain substitution only: the parsed grammatical function must fit the case (rejects
+            # *'das Buch den Professor' = genitive attribute in Akkusativ, or *'Mich sehe …' = subject in Akkusativ)
+            role_case = {"sb": "Nom", "pd": "Nom", "oa": "Acc", "oa2": "Acc", "da": "Dat", "og": "Gen", "ag": "Gen"}
+            expected = role_case.get(span_toks[-1].get("dep_label") or "")
+            if expected is not None and expected != target_case and expected not in same_form_cases:
+                return False
+        # A finite clause keeps its Nominativ subject (rejects e.g. *'Mich sehe den Hund')
+        if require_nominative and not any(
+            t["pos"] in ("noun", "pronoun") and t.get("gram_case") == "Nom" for t in parsed
+        ):
             return False
 
-        # Guard against ungrammatical bare case swaps under incompatible verbs (e.g. *'Ich sehe dem Hund')
-        first_idx = next((i for i, t in enumerate(parsed) if t["id"] == span_toks[0]["id"]), 0)
-        prev_tok = parsed[first_idx - 1] if first_idx > 0 else None
-        has_governing_prep = bool(prev_tok and (prev_tok["pos"] == "preposition" or prev_tok["text"].lower() in CONTRACTIONS))
-
-        if not has_governing_prep:
-            # Find main finite verb lemma in the sentence
-            verb_lemmas = [
-                (t.get("lemma") or t["text"]).lower()
-                for t in parsed
-                if t["pos"] == "verb" and t.get("verb_form") != "Part"
-            ]
-            main_v = next((v for v in verb_lemmas if v not in ("haben", "sein", "werden")), verb_lemmas[0] if verb_lemmas else None)
-            if target_case == "Dat" and main_v and main_v not in DATIVE_VERBS and main_v not in DITRANSITIVE_VERBS and main_v != "sein":
-                return False
-            if target_case == "Acc" and main_v and (main_v in DATIVE_VERBS or main_v in COPULA_VERBS or main_v in GENITIVE_VERBS):
-                return False
-            if target_case == "Gen" and head_tok.get("dep_label") not in ("ag", "nmod", "og") and (not main_v or main_v not in GENITIVE_VERBS):
-                # Bare Genitiv without governing noun or Genitiv verb/preposition is ungrammatical
-                return False
-
+        if self.issue_checker is not None and len(self.issue_checker(candidate)) > original_issue_count:
+            return False
         return True
 
-    def _synthesize_contextual_rewrite(
+    def _adapt_sentences(
         self,
-        target_case: str,
-        target_np: str,
-        active_constituent: dict[str, Any],
-        parsed_tokens: list[dict[str, Any]],
-    ) -> str:
-        """Construct a natural, meaning-preserving German sentence placing `target_np` in `target_case`."""
-        np_cap = target_np[0].upper() + target_np[1:] if target_np else target_np
-        first_word_low = target_np.split()[0].lower() if target_np else ""
-        lower_determiners = {
-            "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "eines",
-            "kein", "keine", "keinen", "keinem", "keines", "mein", "meine", "meinen", "meinem", "meines",
-            "dein", "deine", "deinen", "deinem", "deines", "sein", "seine", "seinen", "seinem", "seines",
-            "ihr", "ihre", "ihren", "ihrem", "ihres", "unser", "unsere", "unseren", "unserem", "unseres",
-            "dieser", "diese", "dieses", "diesen", "diesem", "jeder", "jede", "jedes", "jeden", "jedem",
-            "ich", "mich", "mir", "meiner", "du", "dich", "dir", "deiner", "er", "ihn", "ihm", "seiner",
-            "sie", "ihnen", "ihrer", "es", "wir", "uns", "euch", "euer", "wer", "wen", "wem", "wessen",
-        }
-        np_mid = (target_np[0].lower() + target_np[1:]) if first_word_low in lower_determiners else target_np
-
-        # Extract any trailing prepositional/adverbial adjunct (e.g. 'im Park', 'heute') outside the active constituent
-        c_rel_s, c_rel_e = active_constituent["rel_span"]
-        adjunct_tokens = [
-            t["text"]
-            for t in parsed_tokens
-            if (t["end"] <= c_rel_s or t["start"] >= c_rel_e)
-            and t["constituent"] in ("prepositional_phrase", "adverbial")
-            and t["start"] > 0
-        ]
-        # Avoid keeping active constituent's own governing preposition!
-        gov_p = active_constituent.get("governing_preposition")
-        if gov_p and adjunct_tokens and adjunct_tokens[0] == gov_p:
-            adjunct_tokens = adjunct_tokens[1:]
-        adjunct_str = (" " + " ".join(adjunct_tokens)) if adjunct_tokens else ""
-
-        # Extract main verb lemma + Partizip II from lexicon if transitive -> enables real German Passiv for Nom!
-        verb_tok = next((t for t in parsed_tokens if t["pos"] == "verb" and (t.get("lemma") or "").lower() not in ("haben", "sein", "werden")), None)
-        v_lemma = (verb_tok.get("lemma") or verb_tok["text"]).lower() if verb_tok else ""
-        is_plur = any(t.get("number") == "Plur" for t in active_constituent.get("tokens", [])) or first_word_low in ("wir", "ihr", "alle")
-
-        if target_case == "Nom":
-            if v_lemma and v_lemma not in COPULA_VERBS and v_lemma not in DATIVE_VERBS and active_constituent.get("current_case") == "Acc":
-                vp = self.lexicon.get_full_paradigm(v_lemma).get("verb_paradigm")
-                if vp and vp.get("partizip_ii"):
-                    aux_wird = "werden" if is_plur else ("werde" if first_word_low == "ich" else ("wirst" if first_word_low == "du" else "wird"))
-                    return f"{np_cap} {aux_wird}{adjunct_str} {vp['partizip_ii']}."
-            cop = "sind" if is_plur else ("bin" if first_word_low == "ich" else ("bist" if first_word_low == "du" else "ist"))
-            return f"{np_cap} {cop}{adjunct_str} hier."
-
-        if target_case == "Acc":
-            return f"Ich sehe {np_mid}{adjunct_str}."
-
-        if target_case == "Dat":
-            return f"Ich helfe {np_mid}{adjunct_str}."
-
-        gen_prep = "Trotz" if "wegen" in adjunct_str.lower() else "Wegen"
-        return f"{gen_prep} {np_mid} bleiben wir{adjunct_str} hier."
-
-    def _verify_and_repair_rewrites(
-        self,
-        raw_rewrites: dict[str, str],
-        original_sentence: str,
-        constituent_forms: dict[str, str],
+        original: str,
+        active: dict[str, Any],
+        forms_by_case: dict[str, str],
         optimal_case: str,
-        active_constituent: dict[str, Any],
-        parsed_tokens: list[dict[str, Any]],
-    ) -> dict[str, str]:
-        verified: dict[str, str] = {}
-        for c in CASES:
-            cand = raw_rewrites.get(c, "")
-            if c == optimal_case and cand:
-                verified[c] = cand
-                continue
-            if self._is_rewrite_grammatically_valid(cand, c, constituent_forms[c]):
-                verified[c] = cand
-            else:
-                verified[c] = self._synthesize_contextual_rewrite(
-                    target_case=c,
-                    target_np=constituent_forms[c],
-                    active_constituent=active_constituent,
-                    parsed_tokens=parsed_tokens,
+        patched_optimal: str,
+        left_in_sent: str,
+        right_in_sent: str,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Meaning-preserving whole-sentence variants per case plus a status per case.
+
+        status: 'current' (constituent already fits), 'adapted' (verified LLM rewrite), 'substituted' (plain
+        replacement of the constituent that is already grammatical) or 'unavailable' (no stimmiger Satz found).
+        """
+        sentences: dict[str, str] = {optimal_case: patched_optimal}
+        status: dict[str, str] = {optimal_case: "current"}
+        pending = [c for c in CASES if c != optimal_case]
+        original_issues = len(self.issue_checker(original)) if self.issue_checker is not None else 0
+        original_tokens = self.syntax.analyze(original, engine="spacy_valency")["tokens"]
+        needs_nom = any(t["pos"] in ("noun", "pronoun") and t.get("gram_case") == "Nom" for t in original_tokens)
+
+        def _heuristic_ok(cand: str, c: str, check_roles: bool = False) -> bool:
+            same = {k for k, v in forms_by_case.items() if v == forms_by_case[c]}
+            return (
+                bool(cand)
+                and cand.strip().lower() != original.strip().lower()
+                and self._is_rewrite_valid(
+                    cand, original, c, forms_by_case[c], same, original_issues, needs_nom, check_roles=check_roles
                 )
-        return verified
+            )
+
+        def _judge_probs(cands: list[tuple[str, str]]) -> list[float]:
+            """LLM judge: grammatical, natural and same meaning (skipped for the weak fallback model)."""
+            if not cands:
+                return []
+            if not self.llm.can_judge:
+                return [1.0] * len(cands)
+            return self.llm.judge_sentences([(original, cand) for _c, cand in cands])
+
+        # Round 1 asks for a greedy answer and 5 samples per case, all at once; round 2 is a hotter retry.
+        for specs in (((0.0, 1), (0.7, 5)), ((1.0, 6),)):
+            if not pending:
+                break
+            batches = [
+                CHECK_POOL.submit(
+                    self.rewriter.rewrite_batch, original, active["text"], forms_by_case, list(pending), temp, n
+                )
+                for temp, n in specs
+            ]
+            cands: dict[str, list[str]] = {c: [] for c in pending}
+            for fut in batches:
+                for c, lst in fut.result().items():
+                    cands[c].extend(x for x in lst if x not in cands[c])
+            jobs = [(c, cand) for c in pending for cand in cands[c]]
+            oks = list(CHECK_POOL.map(lambda j: _heuristic_ok(j[1], j[0]), jobs))  # parser + LanguageTool
+            passing = [j for j, ok in zip(jobs, oks) if ok]
+            probs = _judge_probs(passing)
+            best: dict[str, tuple[float, str]] = {}
+            for (c, cand), p in zip(passing, probs):
+                if p >= JUDGE_MIN_PROB and (c not in best or p > best[c][0]):
+                    best[c] = (p, cand)
+            for c in list(pending):
+                if c in best and best[c][1] not in sentences.values():
+                    sentences[c] = best[c][1]
+                    status[c] = "adapted"
+            pending = [c for c in pending if c not in sentences]
+
+        # Plain substitution is only offered when it is already grammatical (e.g. a Dativ object after an
+        # Akkusativ verb is not); otherwise there is no whole-sentence variant and the UI says so.
+        patched_by_case = {c: left_in_sent + forms_by_case[c] + right_in_sent for c in pending}
+        subst_ok = list(CHECK_POOL.map(lambda c: _heuristic_ok(patched_by_case[c], c, check_roles=True), pending))
+        cand_cases = [c for c, ok in zip(pending, subst_ok) if ok]
+        subst_probs = _judge_probs([(c, patched_by_case[c]) for c in cand_cases])
+        accepted = {c for c, p in zip(cand_cases, subst_probs) if p >= JUDGE_SUBSTITUTION_PROB}
+        for c in pending:
+            if c in accepted and patched_by_case[c] not in sentences.values():
+                sentences[c] = patched_by_case[c]
+                status[c] = "substituted"
+            else:
+                status[c] = "unavailable"
+        return sentences, status
 
     def _decline_constituent_all_cases(self, comp: dict[str, Any]) -> tuple[dict[str, str], str]:
         """Return ({Nom: ..., Acc: ..., Dat: ..., Gen: ...}, base_form_label)."""
@@ -672,20 +588,16 @@ class CaseTransformerService:
 
         patched_optimal_sentence = left_in_sent + forms_by_case[optimal_case] + right_in_sent
         sentence_rewrites: dict[str, str] = {}
+        rewrite_status: dict[str, str] = {}
         if include_sentence_rewrites:
-            raw_rewrites = self.rewriter.rewrite_batch(
-                original_sentence=sent_text,
-                constituent_forms=forms_by_case,
+            sentence_rewrites, rewrite_status = self._adapt_sentences(
+                original=sent_text,
+                active=active,
+                forms_by_case=forms_by_case,
                 optimal_case=optimal_case,
-                patched_original_for_optimal=patched_optimal_sentence,
-            )
-            sentence_rewrites = self._verify_and_repair_rewrites(
-                raw_rewrites=raw_rewrites,
-                original_sentence=sent_text,
-                constituent_forms=forms_by_case,
-                optimal_case=optimal_case,
-                active_constituent=active,
-                parsed_tokens=extracted.get("tokens") or [],
+                patched_optimal=patched_optimal_sentence,
+                left_in_sent=left_in_sent,
+                right_in_sent=right_in_sent,
             )
 
         case_options: list[dict[str, Any]] = []
@@ -701,6 +613,7 @@ class CaseTransformerService:
                     "is_optimal_for_sentence": c == optimal_case,
                     "is_current_surface": forms_by_case[c] == active["text"],
                     "adapted_sentence": sentence_rewrites.get(c),
+                    "adapted_status": rewrite_status.get(c),
                     "sentence_replace_range": extracted["sentence_span"],
                 }
             )
@@ -709,7 +622,7 @@ class CaseTransformerService:
             "found": True,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "model": ranker.model_name,
-            "rewriter_model": self.rewriter.hf_id if include_sentence_rewrites else None,
+            "rewriter_model": self.llm.model_id if include_sentence_rewrites else None,
             "sentence": sent_text,
             "sentence_span": extracted["sentence_span"],
             "active_constituent_index": c_idx,

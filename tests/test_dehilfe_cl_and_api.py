@@ -239,9 +239,13 @@ def test_case_transformer_constituent_and_whole_sentence() -> None:
 
     # Verify whole-sentence adaptations include the target case form and do not keep ungrammatical *'Ich sehe dem kleinen Hund'
     for c_key, c_obj in by_case.items():
+        assert c_obj["adapted_status"] in {"current", "adapted", "substituted", "unavailable"}
         sent_out = c_obj["adapted_sentence"]
-        assert sent_out and c_obj["constituent_form"].lower() in sent_out.lower()
-    assert "ich sehe dem kleinen hund" not in by_case["Dat"]["adapted_sentence"].lower()
+        if c_obj["adapted_status"] == "unavailable":
+            assert sent_out is None  # never an invented or ungrammatical sentence
+        else:
+            assert sent_out and c_obj["constituent_form"].lower() in sent_out.lower()
+            assert "ich sehe dem kleinen hund" not in sent_out.lower()
 
 
 def test_b1_learner_cognitive_prompting_scenarios() -> None:
@@ -302,9 +306,120 @@ def test_b1_learner_cognitive_prompting_scenarios() -> None:
     assert "das Buch" in bu_words and "ein Buch" in bu_words
 
 
+def test_ungrammatical_candidates_are_filtered_from_dropdown() -> None:
+    def _words(text: str) -> list[str]:
+        r = client.post("/api/prompt", json={"text": text, "cursor_pos": len(text), "model": "qwen2.5-0.5b", "limit": 12})
+        assert r.status_code == 200
+        return [x["insert_text"] for x in r.json()["suggestions"]]
+
+    # After a Dativ preposition only Dativ determiners may be offered (no verbs/adverbs/bare nouns)
+    assert _words("Letzten Monat zog meine Schwester nach ein") == ["einem", "einer"]
+    # Right after the subject only finite verbs, never English LM leakage
+    ich_ha = _words("Ich ha")
+    assert "habe" in ich_ha and not {"had", "has", "have", "hath"} & set(ich_ha)
+    # Acc verb: no Genitiv article / conjugated verbs / bare nouns for a lowercase determiner prefix
+    kaufe = _words("Ich kaufe ein")
+    assert {"einen", "eine"} <= set(kaufe)
+    assert not {"eines", "einé", "eint", "einladen", "Einer"} & set(kaufe)
+    # Participle slot: no truncated stems or bare nouns
+    ge = _words("Gestern habe ich ge")
+    assert "gesehen" in ge and not {"ges", "gest", "geh"} & set(ge)
+
+
+def test_replace_range_covers_rest_of_word_when_caret_is_mid_word() -> None:
+    text = "Ich wohne in einer neuen Stadt."
+    caret = text.index("einer") + 3  # 'ein|er'
+    r = client.post("/api/prompt", json={"text": text, "cursor_pos": caret, "model": "qwen2.5-0.5b", "limit": 6})
+    assert r.status_code == 200
+    items = r.json()["suggestions"]
+    assert items and items[0]["insert_text"] in ("einem", "einer")
+    start, end = items[0]["replace_range"]
+    assert text[start:end] == "einer"
+
+
+def test_text_utils_and_autofix_helpers() -> None:
+    from dehilfe.services.rewriter import apply_fixes
+    from dehilfe.services.text_utils import content_overlap, noun_overlap, word_diff
+
+    ops = word_diff("Wegen dem Wetter bleiben wir.", "Wegen des Wetters bleiben wir.")
+    assert [o["op"] for o in ops if o["op"] != "equal"] == ["delete", "insert"]
+    assert "".join(("" if i == 0 else (" " if o["sp"] else "")) + o["text"] for i, o in enumerate(ops) if o["op"] != "delete") == "Wegen des Wetters bleiben wir."
+    assert content_overlap("Der Student liest ein Buch.", "Ein Buch liest der Student.") == 1.0
+    assert noun_overlap("Der Student zeigt der Lehrerin das Buch.", "Der Student zeigt das Buch.") < 1.0
+    issues = [{"offset": 6, "end": 9, "error_text": "dem", "replacements": ["des"], "issue_type": "grammar"}]
+    assert apply_fixes("Wegen dem Wetter.", issues) == "Wegen des Wetter."
+
+
+def test_rewrite_endpoint_offers_verified_corrected_option() -> None:
+    text = "Gestern war es kalt. Wegen dem schlechten Wetter wir bleiben zuhause."
+    r = client.post("/api/rewrite", json={"text": text, "cursor_pos": len(text) - 3})
+    assert r.status_code == 200
+    data = r.json()
+    start, end = data["sentence_span"]
+    assert text[start:end] == "Wegen dem schlechten Wetter wir bleiben zuhause."
+    assert data["original_issues"] >= 1 and data["options"]
+    first = data["options"][0]
+    assert first["label"] == "Korrigiert" and "des schlechten Wetters" in first["text"]
+    for opt in data["options"]:
+        assert opt["text"].strip() and opt["diff"]
+        assert opt["similarity"] >= 0.4  # never an unrelated sentence
+
+
+def test_case_sentence_adaptation_stays_related_to_original() -> None:
+    text = "Der junge Student zeigt der netten Lehrerin das neue Buch des Professors."
+    nouns = ("Student", "Lehrerin", "Buch", "Professor")
+    for idx in (0, 3):
+        r = client.post(
+            "/api/transform_case",
+            json={"text": text, "cursor_pos": 0, "constituent_index": idx, "include_sentence_rewrites": True},
+        )
+        assert r.status_code == 200
+        for opt in r.json()["cases"]:
+            assert opt["adapted_status"] in {"current", "adapted", "substituted", "unavailable"}
+            if opt["adapted_sentence"]:
+                assert all(n in opt["adapted_sentence"] for n in nouns), opt  # no canned unrelated sentences
+
+
+def test_english_lookup_handles_typos_phrases_and_embeddings() -> None:
+    matcher = get_state().english_matcher
+    assert matcher.index.ensure_ready(), matcher.index.error  # first run builds the cached embedding index
+    expected = {
+        "hosue": "haus",
+        "studnet": "student",
+        "to hlep": "helfen",
+        "beatiful": "schön",
+        "car": "auto",
+        "to hand over": "übergeben",
+    }
+    for query, gold in expected.items():
+        lemmas = [h["lemma"].lower() for h in matcher.search(query, limit=8)["hits"]]
+        assert gold in lemmas[:3], (query, lemmas)
+    res = matcher.search("hosue")
+    assert res["corrected_query"] == "house"
+    assert res["changes"] == [{"from": "hosue", "to": "house"}]
+    assert matcher.search("car")["changes"] == []  # correctly spelled words are never changed
+
+    r = client.post(
+        "/api/prompt",
+        json={
+            "text": "Ich kaufe ein ",
+            "cursor_pos": len("Ich kaufe ein "),
+            "mode": "english",
+            "english_query": "hosue",
+            "model": "qwen2.5-0.5b",
+            "limit": 8,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["matcher"]["corrected_query"] == "house"
+    assert any(x["lemma"].lower() == "haus" for x in body["suggestions"]), body["suggestions"]
+
+
 def test_web_ui_served() -> None:
     r = client.get("/")
     assert r.status_code == 200
     assert "DeHilfe" in r.text
     assert "EN → DE (Ctrl+E)" in r.text
     assert "KASUS SWITCHER" in r.text
+    assert "Umformulieren (Alt+R)" in r.text

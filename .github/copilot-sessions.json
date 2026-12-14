@@ -5,9 +5,23 @@
     "tool": "session_store_sql",
     "source": "cloud",
     "description": "True cloud recall keys for VS Code GitHub Copilot. Query sessions, checkpoints, turns, and session_refs in the cloud DuckDB store using repository or sdk_session_id.",
-    "bootstrap_sql": "SELECT id, task_id, branch, summary, created_at, updated_at FROM sessions WHERE repository = 'edaschau/DeHilfe' OR id IN ('57ec92dc-8c03-4401-bef2-be7643e326c6') ORDER BY updated_at DESC LIMIT 20"
+    "bootstrap_sql": "SELECT id, task_id, branch, summary, created_at, updated_at FROM sessions WHERE repository = 'edaschau/DeHilfe' OR id IN ('71e01912-f7eb-4297-9eea-edbac581061e', '57ec92dc-8c03-4401-bef2-be7643e326c6', 'eca53c51-5e41-45c0-a754-d54e6b7b18bb') ORDER BY updated_at DESC LIMIT 20"
   },
   "sessions": [
+    {
+      "sdk_session_id": "71e01912-f7eb-4297-9eea-edbac581061e",
+      "repository": "edaschau/DeHilfe",
+      "cloud_query_table": "sessions",
+      "client_name": "vscode-agent-host",
+      "created_at": "2026-12-13T18:59:55.556Z",
+      "updated_at": "2026-12-13T18:59:56.878Z",
+      "checkpoint_count": 0,
+      "git_branch": "main",
+      "linked_commits": [
+        "b79f0d7f38840b4d3a9614115523c12a47bccba3"
+      ],
+      "last_head_commit": "b79f0d7f38840b4d3a9614115523c12a47bccba3"
+    },
     {
       "sdk_session_id": "57ec92dc-8c03-4401-bef2-be7643e326c6",
       "repository": "edaschau/DeHilfe",
@@ -27,6 +41,20 @@
         "e1f2048cb2c34cc4de78ca2ef06d79e8a6b1515e"
       ],
       "last_head_commit": "e1f2048cb2c34cc4de78ca2ef06d79e8a6b1515e"
+    },
+    {
+      "sdk_session_id": "eca53c51-5e41-45c0-a754-d54e6b7b18bb",
+      "repository": "edaschau/DeHilfe",
+      "cloud_query_table": "sessions",
+      "client_name": "vscode-agent-host",
+      "created_at": "2026-11-07T14:21:45.760Z",
+      "updated_at": "2026-11-07T14:21:46.339Z",
+      "checkpoint_count": 0,
+      "git_branch": "main",
+      "linked_commits": [
+        "b79f0d7f38840b4d3a9614115523c12a47bccba3"
+      ],
+      "last_head_commit": "b79f0d7f38840b4d3a9614115523c12a47bccba3"
     }
   ]
 }

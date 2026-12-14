@@ -35,6 +35,7 @@
 
       <button id="enModeBtn" class="btn" type="button" title="Toggle English → German Lookup (Ctrl+E or Alt+E)">EN → DE (Ctrl+E)</button>
       <button id="caseMenuBtn" class="btn" type="button" title="Open Kasus Switcher (Alt+K or Alt+C)">Kasus Menu (Alt+K)</button>
+      <button id="rewriteBtn" class="btn" type="button" title="Rewrite / improve the current sentence (Alt+R)">Umformulieren (Alt+R)</button>
       <button id="compareBtn" class="btn btn-accent" type="button">Compare CL Engines</button>
       <button id="articlesRefBtn" class="btn btn-ghost" type="button">Artikel Matrix</button>
     </div>
@@ -52,6 +53,7 @@
           <span><kbd>Tab</kbd> Apply Top Suggestion</span>
           <span><kbd>Ctrl+E</kbd> / <kbd>Alt+E</kbd> EN→DE Lookup</span>
           <span><kbd>Alt+K</kbd> Kasus Menu</span>
+          <span><kbd>Alt+R</kbd> Rewrite</span>
           <span><kbd>↑</kbd><kbd>↓</kbd> Browse</span>
           <span><kbd>Esc</kbd> Close</span>
         </div>
@@ -88,9 +90,28 @@
               autocomplete="off"
               placeholder="Type English meaning (e.g. car, help, student, read, book)…"
             />
+            <select id="enRankerSelect" class="en-ranker-select" title="Ranker for the English lookup. German BERT runs no LLM.">
+              <option value="german-bert" selected>German BERT (no LLM)</option>
+              <option value="qwen2.5-0.5b">Qwen2.5-0.5B (LLM)</option>
+            </select>
           </div>
           <div id="suggestHeader" class="suggest-header"></div>
           <ul id="suggestList" class="suggest-list"></ul>
+        </div>
+
+        <!-- Alt+R: Grammarly / DeepL-Write-style rewrite options for the current sentence -->
+        <div id="rewritePopup" class="rewrite-popup hidden" role="dialog" aria-label="Rewrite options">
+          <div class="rewrite-top">
+            <span class="rewrite-chip">REWRITE</span>
+            <span id="rewriteHeader" class="rewrite-header"></span>
+          </div>
+          <ul id="rewriteList" class="rewrite-list"></ul>
+          <div class="rewrite-footer">
+            <span><kbd>↑</kbd><kbd>↓</kbd> Browse</span>
+            <span><kbd>Enter</kbd> / <kbd>1-6</kbd> Apply</span>
+            <span><kbd>Esc</kbd> Close</span>
+            <span id="rewriteModelInfo" class="rewrite-model"></span>
+          </div>
         </div>
 
         <!-- Hotkey (Alt+K / Alt+C) Case & Constituent / Sentence Switcher Dropdown -->
@@ -101,7 +122,7 @@
               <span id="caseBaseInfo" class="case-base-info"></span>
               <div class="case-scope-toggle">
                 <button id="scopeConstituentBtn" class="scope-btn active" type="button" title="Replace constituent only (Enter)">Constituent</button>
-                <button id="scopeSentenceBtn" class="scope-btn" type="button" title="Adapt whole sentence via Qwen2.5-1.5B GPU (Shift+Enter)">Whole Sentence (1.5B GPU)</button>
+                <button id="scopeSentenceBtn" class="scope-btn" type="button" title="Adapt the whole sentence with the local instruct LLM (Shift+Enter)">Whole Sentence (LLM)</button>
               </div>
             </div>
             <div id="caseConstituentTabs" class="case-constituent-tabs"></div>
@@ -168,6 +189,24 @@
       </div>
     </aside>
   </main>
+
+  <!-- Collapsible Practice Texts Side Panel -->
+  <aside id="practiceDrawer" class="practice-drawer" aria-label="Übungstexte">
+    <button id="practiceToggle" class="practice-toggle" type="button" aria-expanded="false" title="Toggle practice texts">Übungstexte ▸</button>
+    <div class="practice-body">
+      <div class="panel-header">
+        <h2>Translate EN → DE <small>(≈ B2 · Nom / Akk / Dat / Gen)</small></h2>
+      </div>
+      <select id="practiceSelect" class="practice-select"></select>
+      <p id="practiceText" class="practice-text"></p>
+      <div class="practice-actions">
+        <button id="practiceHintsBtn" class="btn btn-sm btn-ghost" type="button">Show case hints</button>
+        <button id="practicePrevBtn" class="btn btn-sm btn-ghost" type="button" title="Previous text">◂</button>
+        <button id="practiceNextBtn" class="btn btn-sm btn-ghost" type="button" title="Next text">▸</button>
+      </div>
+      <ul id="practiceHints" class="practice-hints hidden"></ul>
+    </div>
+  </aside>
 
   <script type="module" src="/static/app.js"></script>
 </body>

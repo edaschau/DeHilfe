@@ -18,11 +18,21 @@
    - Dual GPU-accelerated lightweight Language Models (`Qwen/Qwen2.5-0.5B` Causal LM vs `dbmdz/bert-base-german-cased` Bidirectional Masked LM) rank suggestions in real time (< 65 ms on RTX 3060).
    - **Live Noun–Article/Possessive Verification & Multi-Determiner Prompting**:
      - Typing a noun after an article/possessive (`Ich kaufe das Auto` vs `Ich kaufe der Auto` or `Ich helfe mein Hund`) immediately highlights the preceding determiner **green** inline if grammatically valid, or **red** with auto-inflected replacement options (`das Auto`, `mein Auto`, `ein Auto` / `meinem Hund`, `dem Hund`) if wrong.
-     - Typing a bare noun (`Aut`, `bu`, or `Ctrl+E` → `car`) automatically prompts context-ranked `das Auto`, `mein Auto`, `ein Auto`, `sein Auto` in the sentence's required case alongside the base `der / die / das` gender badge.
+     - **English lookup without an LLM** (`Ctrl+E`): the English query is typo-corrected with SymSpell (`hosue` → `house`), then three fast sources are fused by reciprocal-rank fusion: the lexicon's exact/full-text match, the Marian translator `Helsinki-NLP/opus-mt-en-de` (n-best), and the cross-lingual embeddings `intfloat/multilingual-e5-small` over `lemma (pos): gloss`. The dropdown header shows the correction. The popup ranks candidates in sentence context with German BERT by default (no LLM); its selector can switch to Qwen2.5-0.5B. The embedding index is built once by `./pull.sh` (cached in `.cache/english_match/`); until it is ready the lookup runs without that source.
+   - Typing a bare noun (`Aut`, `bu`, or `Ctrl+E` → `car`) automatically prompts context-ranked `das Auto`, `mein Auto`, `ein Auto`, `sein Auto` in the sentence's required case alongside the base `der / die / das` gender badge.
    - **Ergonomic Keybindings**: Press **`Tab`** to apply the #1 (or selected) suggestion; **`Enter`** creates a normal newline unless you browsed with **`↑`/`↓`**; press **`Ctrl+E`** (or **`Alt+E`**) to toggle inline **English → German** lookup mode.
 5. **`Alt+K` / `Alt+C` Syntactic Constituent & Whole-Sentence Case Switcher (`Nominativ / Akkusativ / Dativ / Genitiv`)**
    - Press **`Alt+K`** (or **`Alt+C`**) anywhere in a sentence to open the **Kasus Switcher** dropdown:
-     - Cycle across syntactic constituents (`←` / `→`), view exact 4-case constituent declensions + LM sentence-fit scores, or apply GPU **`Qwen/Qwen2.5-1.5B-Instruct`** + symbolically verified whole-sentence case adaptations (`Shift+Enter` or toggle **Whole Sentence**).
+     - Cycle across syntactic constituents (`←` / `→`), view exact 4-case constituent declensions + LM sentence-fit scores, or apply local-LLM whole-sentence case adaptations (`Shift+Enter` or toggle **Whole Sentence**). Every adaptation is verified (target case via the parser, no new LanguageTool/valency issues, all nouns of the original kept); if no meaning-preserving sentence passes, the option says so instead of showing an unrelated sentence.
+6. **`Alt+R` Rewrite options (Grammarly / DeepL-Write style)**
+   - Shows several verified alternatives for the current sentence with a word-level diff: **Korrigiert** (LanguageTool + valency fixes applied) plus **Natürlicher / Formeller / Lockerer / Kürzer / Einfacher (B1)** from a local instruct LLM. Candidates that change the meaning or add grammar issues are dropped. `↑`/`↓` browse, `Enter` or `1-6` apply, `Esc` close.
+7. **Übungstexte side panel**: 10 English ≈B2 paragraphs covering Nominativ/Akkusativ/Dativ/Genitiv to translate with the helper (case hints on demand).
+8. **LanguageTool corrections in the dropdown**: click a highlighted problem and its corrections appear first in the suggestion dropdown.
+
+**Rewrite/case LLM, speed & VRAM**: sentence rewrites and case adaptation run on a local instruct LLM, fastest backend first:
+1. **Ollama / llama.cpp** (default): `qwen3:4b-instruct-2507-q4_K_M` (Apache-2.0, ~2.5 GB VRAM). `./pull.sh` downloads a private Ollama binary into `.cache/ollama/` (no root needed) and the model; DeHilfe starts its own server on port 11435 with 6 parallel slots. Use your own server via `DEHILFE_OLLAMA_URL`.
+2. **Hugging Face transformers** fallback: `Qwen/Qwen3-4B-Instruct-2507` 4-bit NF4 via bitsandbytes (~3 GB), or `Qwen/Qwen2.5-1.5B-Instruct` without CUDA. Force a backend with `DEHILFE_LLM_BACKEND=ollama|transformers`.
+LanguageTool and parser results are cached, and LanguageTool, the parser, LLM generation and the LLM judge run concurrently.
 
 ## Quick Start (Ubuntu)
 

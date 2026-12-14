@@ -27,6 +27,7 @@ os.environ.setdefault("HF_HOME", str(HF_CACHE_DIR))
 import torch  # noqa: E402
 from transformers import AutoModelForCausalLM, AutoModelForMaskedLM, AutoTokenizer  # noqa: E402
 
+from dehilfe.services.english_matcher import EnglishMatcher  # noqa: E402
 from dehilfe.services.lexicon import (  # noqa: E402
     B1_CORE_LEMMAS,
     LexiconService,
@@ -58,6 +59,9 @@ WORD_HEAD_RE = re.compile(r"^\s*([A-Za-zÄÖÜäöüß]+)")
 TOKEN_SPLIT_RE = re.compile(r"[A-Za-zÄÖÜäöüß]+|[.,!?;:]")
 TRAILING_DET_RE = re.compile(r"(?:^|(?<=\s))(?P<det>[A-Za-zÄÖÜäöüß]+)(?:\s+(?P<adj>[a-zäöüß]+))?\s+$")
 SENT_START_AFTER_PUNCT_RE = re.compile(r"[.!?\n]\s*$")
+
+
+_WORD_TAIL_RE = re.compile(r"\w*")
 
 
 def _is_sentence_initial(context_before: str) -> bool:
@@ -832,8 +836,9 @@ class MaskedGermanBertRanker:
 class NeuroSymbolicPrompter:
     """Orchestrates Symbolic Slot Unification + Dual Neural Ranking (`qwen2.5-0.5b` & `german-bert`)."""
 
-    def __init__(self, lexicon: LexiconService) -> None:
+    def __init__(self, lexicon: LexiconService, english_matcher: EnglishMatcher | None = None) -> None:
         self.lexicon = lexicon
+        self.english_matcher = english_matcher or EnglishMatcher(lexicon)
         self.slot_analyzer = SymbolicSlotAnalyzer(lexicon)
         self.qwen_ranker = CausalQwenRanker()
         self.bert_ranker = MaskedGermanBertRanker()
@@ -1145,6 +1150,46 @@ class NeuroSymbolicPrompter:
             },
         }
 
+    def _fits_slot(self, role: str, exp_case: str | None, word: str, pos: str, prefix: str) -> bool:
+        """Strict grammar gate for lexicon-prefix and LM-proposed words (symbolic candidates bypass it).
+
+        Prevents grammatically impossible words (verbs/adverbs/bare nouns after a preposition, English
+        LM leakage, finite non-verbs right after the subject) from showing up in the dropdown.
+        """
+        wl = word.lower()
+        lower_prefix = bool(prefix) and prefix[0].islower()
+        if pos == "noun" and lower_prefix and role != "subject_start":
+            return False  # a lowercase prefix cannot start a bare noun
+        if role == "after_preposition" and exp_case:
+            if pos == "noun":
+                return True
+            if wl in DETERMINER_LOOKUP:
+                return any(r[0] == exp_case for r in DETERMINER_LOOKUP[wl])
+            if pos in ("pron", "pronoun"):
+                return any(pr.get(exp_case) == wl for pr in PRONOUN_PARADIGMS)
+            if pos in ("num", "numeral"):
+                return wl != "eins"
+            if pos in ("adj", "adjective"):
+                case_low = exp_case.lower()
+                return any(
+                    m["category"] == "ADJ" and m["case"] == case_low
+                    for m in self.lexicon.analyze_morphology(word)
+                )
+            return False
+        if role == "verb_object" and exp_case:
+            if pos == "verb":
+                return False
+            if pos != "noun" and wl in DETERMINER_LOOKUP:
+                ok_cases = {exp_case} | ({"Dat"} if exp_case == "Acc" else set())
+                return any(r[0] in ok_cases for r in DETERMINER_LOOKUP[wl])
+        if role in ("v2_finite_verb", "v2_finite_verb_any_person"):
+            return pos == "verb"
+        if role in ("satzklammer_pp2", "satzklammer_inf", "infinitive_after_zu", "nebensatz_final_verb") and pos == "noun":
+            return False
+        if role == "satzklammer_pp2" and pos == "verb":
+            return any(m["category"] == "V" and m["tense"] == "ppast" for m in self.lexicon.analyze_morphology(word))
+        return True
+
     def _collect_german_candidates(
         self,
         slot: dict[str, Any],
@@ -1396,6 +1441,8 @@ class NeuroSymbolicPrompter:
                 # In Nebensatz verb-final, avoid noise nouns when typing lowercase verb prefix
                 if role == "nebensatz_final_verb" and r["pos"] == "noun" and prefix[0].islower():
                     continue
+                if not self._fits_slot(role, exp_case, r["form"], r["pos"], prefix):
+                    continue
                 badge_bits = [r["pos"]]
                 if r.get("gram_case"):
                     badge_bits.append(CASE_LABELS_DE.get(r["gram_case"], r["gram_case"]))
@@ -1422,6 +1469,9 @@ class NeuroSymbolicPrompter:
                 pool[lm_word]["grammar_bonus"] += 0.6
                 continue
             morphs = self.lexicon.analyze_morphology(lm_word)
+            lm_low = lm_word.lower()
+            if not morphs and lm_low not in DETERMINER_LOOKUP and lm_low not in PREPOSITION_VALENCY and not self.lexicon.get_full_paradigm(lm_word).get("found"):
+                continue
             # Strict modal/zu Infinitiv enforcement: never suggest conjugated finite forms like 'mache'/'macht'!
             if role in ("satzklammer_inf", "infinitive_after_zu"):
                 is_inf = any(m["category"] == "V" and m["lemma"].lower() == lm_word.lower() for m in morphs)
@@ -1468,6 +1518,8 @@ class NeuroSymbolicPrompter:
                 elif paradigm.get("type") == "preposition":
                     gloss = paradigm.get("usage_note_en", "preposition")
                     pos_tag = "prep"
+            if not self._fits_slot(role, exp_case, lm_word, pos_tag, prefix):
+                continue
             _add(
                 lm_word,
                 pos_tag,
@@ -1787,8 +1839,11 @@ class NeuroSymbolicPrompter:
                 }
 
         ranked = sorted(ranked_map.values(), key=lambda x: x["score"], reverse=True)
+        # Caret inside a word ('ein|er'): replace the whole word, not just the part left of the caret
+        word_end = c_pos + (len(_WORD_TAIL_RE.match(right_text).group(0)) if prefix else 0)
         for item in ranked:
             item.pop("_det_check", None)
+            item["replace_range"] = [item["replace_range"][0], max(item["replace_range"][1], word_end)]
         top_replace_range = ranked[0]["replace_range"] if ranked else [default_replace_start, c_pos]
 
         return {
@@ -1831,7 +1886,9 @@ class NeuroSymbolicPrompter:
         right_text = text[c_pos:]
 
         slot = self.slot_analyzer.analyze(left_text, right_text)
-        lex_hits = self.lexicon.search_english(english_query, limit=16)
+        match = self.english_matcher.search(english_query, limit=16)
+        lex_hits = match["hits"]
+        matcher_info = {key: match[key] for key in ("corrected_query", "changes", "sources", "index_status")}
         if not lex_hits:
             return {
                 "mode": "english",
@@ -1841,6 +1898,7 @@ class NeuroSymbolicPrompter:
                 "replace_range": [c_pos, c_pos],
                 "prev_determiner_check": None,
                 "slot": {"reason": slot["slot_reason"], "expected_case": slot["expected_case"]},
+                "matcher": matcher_info,
                 "suggestions": [],
             }
 
@@ -1861,7 +1919,7 @@ class NeuroSymbolicPrompter:
         for hit in lex_hits:
             lexical_bonus = (2.2 if hit["lexical_match_tier"] == 0 else (1.2 if hit["lexical_match_tier"] == 1 else 0.0)) + min(
                 1.4, math.log1p(hit["sense_count"]) * 0.35
-            )
+            ) + float(hit.get("match_bonus", 0.0))
 
             # Specialized multi-determiner & prev-article verification path for NOUNS!
             if hit["pos"] == "noun" and hit.get("noun_forms"):
@@ -2030,6 +2088,7 @@ class NeuroSymbolicPrompter:
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "replace_range": top_rr,
             "prev_determiner_check": prev_determiner_check,
+            "matcher": matcher_info,
             "slot": {
                 "expected_role": slot["expected_role"],
                 "expected_case": exp_case,

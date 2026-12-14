@@ -1,4 +1,5 @@
 // DeHilfe Zero-Build Vanilla ES Module Client
+import { PRACTICE_TEXTS } from "/static/practice_texts.js";
 const editor = document.getElementById("editor");
 const editorBackdrop = document.getElementById("editorBackdrop");
 const caretMirror = document.getElementById("caretMirror");
@@ -18,8 +19,15 @@ const caseOptionsList = document.getElementById("caseOptionsList");
 const scopeConstituentBtn = document.getElementById("scopeConstituentBtn");
 const scopeSentenceBtn = document.getElementById("scopeSentenceBtn");
 
+const rewritePopup = document.getElementById("rewritePopup");
+const rewriteHeader = document.getElementById("rewriteHeader");
+const rewriteList = document.getElementById("rewriteList");
+const rewriteModelInfo = document.getElementById("rewriteModelInfo");
+const rewriteBtn = document.getElementById("rewriteBtn");
+
 const syntaxEngineSelect = document.getElementById("syntaxEngineSelect");
 const promptModelSelect = document.getElementById("promptModelSelect");
+const enRankerSelect = document.getElementById("enRankerSelect");
 const compareBtn = document.getElementById("compareBtn");
 const articlesRefBtn = document.getElementById("articlesRefBtn");
 const closeCompareBtn = document.getElementById("closeCompareBtn");
@@ -53,6 +61,9 @@ let savedCursorPos = 0;
 let sentenceDetChecks = [];
 let livePromptDetCheck = null;
 let ltMatchesCache = [];
+let ltSnapshotText = ""; // text the cached LanguageTool offsets belong to
+let detSnapshotText = ""; // text the cached determiner checks belong to
+let ltFocusPending = false; // caret moved into a flagged span -> show corrections first
 let latestSyntaxPayload = { engine: "spacy_valency", tokens: [], latency_ms: 0 };
 
 // Case Switcher (Alt+K / Alt+C) state
@@ -61,6 +72,12 @@ let caseMenuScope = "constituent"; // "constituent" | "sentence"
 let caseState = null;
 let selectedCaseIndex = 0;
 let caseAbort = null;
+
+// Rewrite (Alt+R) state
+let rewriteOpen = false;
+let rewriteState = null;
+let rewriteIndex = 0;
+let rewriteAbort = null;
 
 let promptTimer = null;
 let fastSyntaxTimer = null;
@@ -232,8 +249,77 @@ function closePopup() {
   }
 }
 
+// LanguageTool / determiner-check issues whose span contains the caret
+function collectIssuesAtCaret(pos) {
+  const text = editor.value;
+  const issues = [];
+  if (ltSnapshotText === text) {
+    for (const m of ltMatchesCache) {
+      const s = Number(m.offset || 0);
+      const e = Number(m.end ?? s + Number(m.length || 0));
+      if (e > s && pos >= s && pos <= e) {
+        issues.push({ start: s, end: e, message: m.message || "", rule: m.rule_id || "", replacements: m.replacements || [] });
+      }
+    }
+  }
+  if (detSnapshotText === text) {
+    for (const dc of sentenceDetChecks) {
+      const [s, e] = dc.np_span || dc.span || [0, 0];
+      if (dc.status === "invalid" && e > s && pos >= s && pos <= e) {
+        issues.push({ start: s, end: e, message: dc.message || "", rule: "DEHILFE_DET", replacements: dc.replacements || [] });
+      }
+    }
+  }
+  return issues;
+}
+
+function buildLtItems(issues) {
+  const seen = new Set();
+  const items = [];
+  for (const iss of issues) {
+    for (const rep of iss.replacements.slice(0, 5)) {
+      const key = `${iss.start}:${iss.end}:${rep}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        insert_text: rep,
+        display_word: rep || "(entfernen)",
+        replace_range: [iss.start, iss.end],
+        gloss_en: iss.message,
+        grammar_badge: `✎ ${iss.rule || "LanguageTool"}`,
+        pos: "lt_fix",
+        lemma: "",
+        base_article: null,
+        score: "",
+        exact: true,
+      });
+    }
+  }
+  return items.slice(0, 8);
+}
+
+// English lookup status line: what was corrected and whether the embedding index is ready
+function englishMatcherHeader(matcher) {
+  const fixes = (matcher.changes || []).map((c) => `${c.from} → ${c.to}`).join(", ");
+  const parts = [];
+  if (fixes) parts.push(`Tippfehler korrigiert: ${fixes}`);
+  parts.push(`Suche: ${matcher.corrected_query || "—"}`);
+  if (matcher.index_status && matcher.index_status !== "ready") parts.push("Semantik-Index wird aufgebaut …");
+  return parts.join(" · ");
+}
+
 function renderSuggestions(payload) {
-  currentSuggestions = payload.suggestions || [];
+  const regular = payload.suggestions || [];
+  const ltFocus = ltFocusPending;
+  ltFocusPending = false;
+  let ltItems = [];
+  let ltMessage = "";
+  if (!englishMode && !caseMenuOpen) {
+    const issues = collectIssuesAtCaret(editor.selectionStart);
+    ltItems = buildLtItems(issues);
+    ltMessage = issues.find((i) => i.replacements.length)?.message || "";
+  }
+  currentSuggestions = ltFocus ? [...ltItems, ...regular] : [...regular, ...ltItems];
   replaceRange = payload.replace_range || [editor.selectionStart, editor.selectionStart];
   selectedIndex = 0;
   userNavigatedSuggestions = false;
@@ -261,7 +347,11 @@ function renderSuggestions(payload) {
   }
 
   positionPopup(suggestPopup, englishMode ? savedCursorPos : editor.selectionStart);
-  if (payload.prev_determiner_check?.status === "invalid") {
+  if (ltFocus && ltItems.length) {
+    suggestHeader.textContent = `✎ ${ltMessage}`;
+  } else if (englishMode && payload.matcher) {
+    suggestHeader.textContent = englishMatcherHeader(payload.matcher);
+  } else if (payload.prev_determiner_check?.status === "invalid") {
     suggestHeader.textContent = payload.prev_determiner_check.message;
   } else {
     suggestHeader.textContent = payload.slot?.reason || "Context & grammar-ranked suggestions";
@@ -269,7 +359,7 @@ function renderSuggestions(payload) {
 
   suggestList.innerHTML = currentSuggestions
     .map((item, idx) => {
-      const activeCls = idx === selectedIndex ? "active" : "";
+      const activeCls = (idx === selectedIndex ? "active" : "") + (item.pos === "lt_fix" ? " lt-fix" : "");
       const basePill = item.base_article
         ? `<span class="base-gender-pill" title="Grundform (Nominativ Singular)">${escapeHtml(item.base_article)}</span>`
         : "";
@@ -280,7 +370,7 @@ function renderSuggestions(payload) {
           <span class="sug-meta">
             ${basePill}
             <span class="sug-badge">${escapeHtml(item.grammar_badge || item.pos)}</span>
-            <span class="sug-score">${item.score}</span>
+            ${item.score === "" ? "" : `<span class="sug-score">${item.score}</span>`}
           </span>
         </li>
       `;
@@ -310,8 +400,9 @@ function acceptSuggestion(index) {
   const before = text.slice(0, start);
   const after = text.slice(end);
 
-  const needsLeadSpace = before.length > 0 && !/\s$/.test(before) && !/[([{„"']$/.test(before);
-  const needsTrailSpace = after.length === 0 || (!/^\s/.test(after) && !/^[.,!?;:)\]}]/.test(after));
+  const exact = item.exact === true; // LanguageTool fixes replace precisely their span
+  const needsLeadSpace = !exact && before.length > 0 && !/\s$/.test(before) && !/[([{„"']$/.test(before);
+  const needsTrailSpace = !exact && (after.length === 0 || (!/^\s/.test(after) && !/^[.,!?;:)\]}]/.test(after)));
 
   const inserted = `${needsLeadSpace ? " " : ""}${item.insert_text}${needsTrailSpace ? " " : ""}`;
   editor.value = before + inserted + after;
@@ -322,18 +413,20 @@ function acceptSuggestion(index) {
   }
   suggestPopup.classList.add("hidden");
   currentSuggestions = [];
+  ltMatchesCache = [];
+  sentenceDetChecks = [];
   updateDetCheckBanner(null);
   editor.focus();
   editor.setSelectionRange(newPos, newPos);
 
-  inspectWord(item.lemma || item.insert_text);
+  if (!exact) inspectWord(item.lemma || item.insert_text);
   scheduleFastSyntax(25);
   scheduleGrammarCheck(220);
   schedulePrompt(95);
 }
 
 async function fetchPrompt() {
-  if (caseMenuOpen) return;
+  if (caseMenuOpen || rewriteOpen) return;
   if (promptAbort) promptAbort.abort();
   promptAbort = new AbortController();
 
@@ -356,7 +449,7 @@ async function fetchPrompt() {
         cursor_pos: cursorPos,
         mode: isEn ? "english" : "german",
         english_query: enQ,
-        model: promptModelSelect.value,
+        model: isEn ? enRankerSelect.value : promptModelSelect.value,
         limit: 8,
       }),
     });
@@ -394,6 +487,7 @@ async function fetchFastSyntax() {
     const data = await resp.json();
     latestSyntaxPayload = data.syntax || { tokens: [], latency_ms: 0 };
     sentenceDetChecks = data.determiner_checks || [];
+    detSnapshotText = reqText;
     renderTokensChips(latestSyntaxPayload, ltMatchesCache);
     renderEditorBackdrop();
   } catch (err) {
@@ -427,12 +521,17 @@ async function fetchGrammarCheck() {
     const data = await resp.json();
     latestSyntaxPayload = data.syntax || latestSyntaxPayload;
     sentenceDetChecks = data.determiner_checks || sentenceDetChecks;
+    detSnapshotText = reqText;
     const gram = data.grammar || { matches: [], latency_ms: 0 };
     ltMatchesCache = gram.matches || [];
+    ltSnapshotText = reqText;
     ltLatencyPill.textContent = `LT: ${gram.latency_ms} ms`;
     renderTokensChips(latestSyntaxPayload, ltMatchesCache);
     renderLtIssues(ltMatchesCache);
     renderEditorBackdrop();
+    if (!englishMode && !caseMenuOpen && document.activeElement === editor && collectIssuesAtCaret(editor.selectionStart).length) {
+      schedulePrompt(40);
+    }
   } catch (err) {
     if (err.name !== "AbortError") console.error(err);
   }
@@ -703,6 +802,7 @@ function closeCaseMenu() {
 }
 
 async function openCaseMenu(constituentIndex = null) {
+  if (rewriteOpen) closeRewriteMenu();
   clearTimeout(promptTimer);
   if (promptAbort) promptAbort.abort();
   closePopup();
@@ -747,7 +847,7 @@ async function openCaseMenu(constituentIndex = null) {
     renderCasePopup(fastData);
     renderEditorBackdrop();
 
-    // Step 2: Hydrate Qwen2.5-1.5B-Instruct GPU whole-sentence case adaptations asynchronously!
+    // Step 2: Hydrate local-LLM whole-sentence case adaptations asynchronously!
     const activeIdx = fastData.active_constituent_index;
     const fullResp = await fetch("/api/transform_case", {
       method: "POST",
@@ -773,13 +873,22 @@ async function openCaseMenu(constituentIndex = null) {
       (fullData.cases || []).forEach((opt, idx) => {
         if (sentNodes[idx] && opt.adapted_sentence) {
           sentNodes[idx].classList.remove("muted");
-          sentNodes[idx].innerHTML = `↳ <strong>${prefixLbl}</strong> ${escapeHtml(opt.adapted_sentence)}`;
+          sentNodes[idx].innerHTML = sentencePreviewInner(opt, prefixLbl);
+        } else if (sentNodes[idx] && opt.adapted_status === "unavailable") {
+          sentNodes[idx].innerHTML = `↳ <span class="rewrite-warn">⚠ Kein stimmiger Satz gefunden – Enter ersetzt nur den Ausdruck</span>`;
         }
       });
     }
   } catch (err) {
     if (err.name !== "AbortError") console.error(err);
   }
+}
+
+function sentencePreviewInner(opt, prefixLbl) {
+  let tag = "";
+  if (opt.adapted_status === "adapted") tag = ` <span class="rewrite-ok">✓ umformuliert &amp; geprüft</span>`;
+  else if (opt.adapted_status === "substituted") tag = ` <span class="rewrite-warn">⚠ nur Ausdruck ersetzt – Verb/Präposition ggf. anpassen</span>`;
+  return `↳ <strong>${prefixLbl}</strong> ${escapeHtml(opt.adapted_sentence)}${tag}`;
 }
 
 function renderCasePopup(data) {
@@ -806,9 +915,9 @@ function renderCasePopup(data) {
       if (opt.adapted_sentence) {
         const prefixLbl =
           caseMenuScope === "sentence" ? "Apply Full Sentence:" : "Shift+Enter Full Sentence:";
-        sentPreview = `<div class="case-opt-sent">↳ <strong>${prefixLbl}</strong> ${escapeHtml(opt.adapted_sentence)}</div>`;
+        sentPreview = `<div class="case-opt-sent">${sentencePreviewInner(opt, prefixLbl)}</div>`;
       } else {
-        sentPreview = `<div class="case-opt-sent muted">↳ Generating 1.5B GPU sentence adaptation…</div>`;
+        sentPreview = `<div class="case-opt-sent muted">↳ Generating verified sentence adaptation…</div>`;
       }
 
       return `
@@ -863,6 +972,122 @@ function applyCaseOption(index, forceWholeSentence = false) {
   scheduleGrammarCheck(180);
 }
 
+// ============================================================================
+// Alt+R Grammarly / DeepL-Write-style rewrite options for the current sentence
+// ============================================================================
+function closeRewriteMenu() {
+  if (rewriteAbort) rewriteAbort.abort();
+  rewriteOpen = false;
+  rewriteState = null;
+  rewritePopup.classList.add("hidden");
+}
+
+function renderDiff(ops) {
+  return ops
+    .map((op) => `${op.sp ? " " : ""}${op.op === "equal" ? escapeHtml(op.text) : `<span class="df-${op.op}">${escapeHtml(op.text)}</span>`}`)
+    .join("");
+}
+
+function renderRewritePopup() {
+  const st = rewriteState;
+  if (!st) return;
+  const issueNote = st.original_issues ? ` · ${st.original_issues} Problem(e) gefunden` : " · keine Fehler gefunden";
+  rewriteHeader.textContent = `„${st.sentence}“${issueNote}`;
+  const llm = st.llm || {};
+  rewriteModelInfo.textContent = llm.model
+    ? `${llm.model.split("/").pop()} · ${llm.quantization}${llm.vram_gb ? ` · ${llm.vram_gb} GB` : ""} · ${st.latency_ms} ms`
+    : "";
+
+  if (!st.options.length) {
+    rewriteList.innerHTML = `<li class="rewrite-empty">Keine überprüften Alternativen gefunden – der Satz ist so in Ordnung.</li>`;
+    return;
+  }
+  rewriteList.innerHTML = st.options
+    .map((opt, idx) => {
+      const health = opt.issues
+        ? `<span class="rewrite-warn">⚠ ${opt.issues} Hinweis(e)</span>`
+        : `<span class="rewrite-ok">✓ LanguageTool: ok</span>`;
+      const note = opt.note ? `<span class="rewrite-note">${escapeHtml(opt.note)}</span>` : "";
+      return `
+        <li class="rewrite-item ${idx === rewriteIndex ? "active" : ""}" data-index="${idx}" title="${escapeHtml(opt.text)}">
+          <div class="rewrite-item-head">
+            <span class="rewrite-label ${opt.kind === "rules" ? "rules" : ""}">${idx + 1} · ${escapeHtml(opt.label)}</span>
+            ${health}
+            <span class="rewrite-sim">≈ ${Math.round(opt.similarity * 100)} % Inhalt</span>
+            ${note}
+          </div>
+          <div class="rewrite-text">${renderDiff(opt.diff)}</div>
+        </li>`;
+    })
+    .join("");
+}
+
+function updateActiveRewriteHighlight() {
+  rewriteList.querySelectorAll(".rewrite-item").forEach((el, idx) => {
+    el.classList.toggle("active", idx === rewriteIndex);
+    if (idx === rewriteIndex) el.scrollIntoView({ block: "nearest" });
+  });
+}
+
+async function openRewriteMenu() {
+  if (caseMenuOpen) closeCaseMenu();
+  clearTimeout(promptTimer);
+  if (promptAbort) promptAbort.abort();
+  closePopup();
+  if (!editor.value.trim()) return;
+  if (rewriteAbort) rewriteAbort.abort();
+  rewriteAbort = new AbortController();
+  rewriteOpen = true;
+  rewriteState = null;
+  rewriteIndex = 0;
+  rewriteHeader.textContent = "Umformulierungen werden erzeugt und geprüft …";
+  rewriteModelInfo.textContent = "";
+  rewriteList.innerHTML = "";
+  rewritePopup.classList.remove("hidden");
+
+  const reqText = editor.value;
+  try {
+    const resp = await fetch("/api/rewrite", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: rewriteAbort.signal,
+      body: JSON.stringify({ text: reqText, cursor_pos: editor.selectionStart }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (!rewriteOpen || editor.value !== reqText) return;
+    rewriteState = data;
+    renderRewritePopup();
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    rewriteHeader.textContent = `Fehler: ${err.message}`;
+  }
+}
+
+function applyRewriteOption(index) {
+  const opt = rewriteState?.options?.[index];
+  if (!opt) return;
+  const [start, end] = rewriteState.sentence_span;
+  const text = editor.value;
+  editor.value = text.slice(0, start) + opt.text + text.slice(end);
+  const newPos = start + opt.text.length;
+  closeRewriteMenu();
+  clearTimeout(promptTimer);
+  if (promptAbort) promptAbort.abort();
+  closePopup();
+  ltMatchesCache = [];
+  sentenceDetChecks = [];
+  updateDetCheckBanner(null);
+  editor.focus();
+  editor.setSelectionRange(newPos, newPos);
+  scheduleFastSyntax(25);
+  scheduleGrammarCheck(220);
+}
+
+function isRewriteHotkey(e) {
+  return e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyR";
+}
+
 function isCaseHotkey(e) {
   return e.altKey && !e.ctrlKey && !e.metaKey && (e.code === "KeyK" || e.code === "KeyC");
 }
@@ -882,6 +1107,16 @@ window.addEventListener("keydown", (e) => {
     }
     return;
   }
+  if (isRewriteHotkey(e)) {
+    e.preventDefault();
+    if (rewriteOpen) {
+      closeRewriteMenu();
+      editor.focus();
+    } else {
+      openRewriteMenu();
+    }
+    return;
+  }
   if (isCaseHotkey(e)) {
     e.preventDefault();
     if (caseMenuOpen) {
@@ -895,8 +1130,33 @@ window.addEventListener("keydown", (e) => {
 
 // Event Listeners
 editor.addEventListener("keydown", (e) => {
-  if (isCaseHotkey(e) || isEnglishToggleHotkey(e)) {
+  if (isCaseHotkey(e) || isEnglishToggleHotkey(e) || isRewriteHotkey(e)) {
     return; // handled by global listener
+  }
+
+  if (rewriteOpen) {
+    const n = rewriteState?.options?.length || 0;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeRewriteMenu();
+    } else if (n && e.key === "ArrowDown") {
+      e.preventDefault();
+      rewriteIndex = (rewriteIndex + 1) % n;
+      updateActiveRewriteHighlight();
+    } else if (n && e.key === "ArrowUp") {
+      e.preventDefault();
+      rewriteIndex = (rewriteIndex - 1 + n) % n;
+      updateActiveRewriteHighlight();
+    } else if (n && (e.key === "Enter" || e.key === "Tab")) {
+      e.preventDefault();
+      applyRewriteOption(rewriteIndex);
+    } else if (n && /^[1-9]$/.test(e.key) && Number(e.key) <= n && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      applyRewriteOption(Number(e.key) - 1);
+    } else if (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete") {
+      closeRewriteMenu();
+    }
+    return;
   }
 
   if (caseMenuOpen && caseState?.cases?.length) {
@@ -989,8 +1249,10 @@ editor.addEventListener("keydown", (e) => {
 
 editor.addEventListener("input", () => {
   if (caseMenuOpen) closeCaseMenu();
+  if (rewriteOpen) closeRewriteMenu();
   sentenceDetChecks = [];
   ltMatchesCache = [];
+  ltFocusPending = false;
   livePromptDetCheck = null;
   detCheckBadge.classList.add("hidden");
   renderEditorBackdrop();
@@ -1002,7 +1264,17 @@ editor.addEventListener("input", () => {
 editor.addEventListener("scroll", syncBackdropGeometry);
 
 editor.addEventListener("click", () => {
-  if (!englishMode && !caseMenuOpen) schedulePrompt(110);
+  if (englishMode || caseMenuOpen) return;
+  ltFocusPending = collectIssuesAtCaret(editor.selectionStart).length > 0;
+  schedulePrompt(110);
+});
+
+editor.addEventListener("keyup", (e) => {
+  if (englishMode || caseMenuOpen || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+  if (collectIssuesAtCaret(editor.selectionStart).length) {
+    ltFocusPending = true;
+    schedulePrompt(60);
+  }
 });
 
 enQueryInput.addEventListener("keydown", (e) => {
@@ -1042,6 +1314,19 @@ suggestList.addEventListener("mousedown", (e) => {
   if (!li) return;
   e.preventDefault();
   acceptSuggestion(Number(li.dataset.index));
+});
+
+rewriteList.addEventListener("mousedown", (e) => {
+  const li = e.target.closest(".rewrite-item");
+  if (!li) return;
+  e.preventDefault();
+  applyRewriteOption(Number(li.dataset.index));
+});
+
+rewriteBtn.addEventListener("click", () => {
+  editor.focus();
+  if (rewriteOpen) closeRewriteMenu();
+  else openRewriteMenu();
 });
 
 caseConstituentTabs.addEventListener("mousedown", (e) => {
@@ -1110,6 +1395,7 @@ syntaxEngineSelect.addEventListener("change", () => {
   scheduleGrammarCheck(150);
 });
 promptModelSelect.addEventListener("change", () => fetchPrompt());
+enRankerSelect.addEventListener("change", () => fetchPrompt());
 compareBtn.addEventListener("click", runComparison);
 closeCompareBtn.addEventListener("click", () => comparePanel.classList.add("hidden"));
 articlesRefBtn.addEventListener("click", () => inspectWord("der"));
@@ -1119,3 +1405,49 @@ renderEditorBackdrop();
 fetchFastSyntax();
 fetchGrammarCheck();
 inspectWord("geben");
+
+// Practice texts side panel
+const practiceDrawer = document.getElementById("practiceDrawer");
+const practiceToggle = document.getElementById("practiceToggle");
+const practiceSelect = document.getElementById("practiceSelect");
+const practiceText = document.getElementById("practiceText");
+const practiceHints = document.getElementById("practiceHints");
+const practiceHintsBtn = document.getElementById("practiceHintsBtn");
+
+function setPracticeOpen(open) {
+  practiceDrawer.classList.toggle("open", open);
+  document.body.classList.toggle("practice-open", open);
+  practiceToggle.setAttribute("aria-expanded", String(open));
+  practiceToggle.textContent = open ? "Übungstexte ◂" : "Übungstexte ▸";
+  localStorage.setItem("dehilfe.practiceOpen", open ? "1" : "0");
+}
+
+function showPracticeText(index) {
+  const item = PRACTICE_TEXTS[index];
+  practiceSelect.value = String(index);
+  practiceText.textContent = item.text;
+  practiceHints.innerHTML = item.hints.map((h) => `<li>${escapeHtml(h)}</li>`).join("");
+  practiceHints.classList.add("hidden");
+  practiceHintsBtn.textContent = "Show case hints";
+  localStorage.setItem("dehilfe.practiceIndex", String(index));
+}
+
+practiceSelect.innerHTML = PRACTICE_TEXTS.map(
+  (t, i) => `<option value="${i}">${escapeHtml(t.title)}</option>`,
+).join("");
+practiceSelect.addEventListener("change", () => showPracticeText(Number(practiceSelect.value)));
+practiceToggle.addEventListener("click", () => setPracticeOpen(!practiceDrawer.classList.contains("open")));
+document.getElementById("practicePrevBtn").addEventListener("click", () =>
+  showPracticeText((Number(practiceSelect.value) + PRACTICE_TEXTS.length - 1) % PRACTICE_TEXTS.length),
+);
+document.getElementById("practiceNextBtn").addEventListener("click", () =>
+  showPracticeText((Number(practiceSelect.value) + 1) % PRACTICE_TEXTS.length),
+);
+practiceHintsBtn.addEventListener("click", () => {
+  const hidden = practiceHints.classList.toggle("hidden");
+  practiceHintsBtn.textContent = hidden ? "Show case hints" : "Hide case hints";
+});
+
+const savedPracticeIndex = Number(localStorage.getItem("dehilfe.practiceIndex"));
+showPracticeText(savedPracticeIndex >= 0 && savedPracticeIndex < PRACTICE_TEXTS.length ? savedPracticeIndex : 0);
+setPracticeOpen(localStorage.getItem("dehilfe.practiceOpen") === "1");

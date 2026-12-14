@@ -10,6 +10,8 @@ from typing import Any
 
 import language_tool_python
 
+from dehilfe.services.text_utils import ResultCache
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LT_CACHE = REPO_ROOT / ".cache" / "languagetool"
 
@@ -24,6 +26,7 @@ class GrammarCheckerService:
         os.environ.setdefault("LTP_PATH", str(self.cache_dir))
         self._tool: language_tool_python.LanguageTool | None = None
         self._lock = threading.Lock()
+        self._cache = ResultCache(256)
 
     def _get_tool(self) -> language_tool_python.LanguageTool:
         if self._tool is None:
@@ -36,6 +39,9 @@ class GrammarCheckerService:
         self._get_tool().check("Hallo.")
 
     def check(self, text: str) -> dict[str, Any]:
+        return self._cache.get_or_compute(text, lambda: self._check_uncached(text))
+
+    def _check_uncached(self, text: str) -> dict[str, Any]:
         t0 = time.perf_counter()
         if not text or not text.strip():
             return {"matches": [], "latency_ms": 0.0, "language": self.lang}
