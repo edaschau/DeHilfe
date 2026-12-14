@@ -10,10 +10,12 @@ Exposes low-latency endpoints for:
 
 from __future__ import annotations
 
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import torch
 from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -89,6 +91,7 @@ class AppState:
         self.english_matcher = EnglishMatcher(self.lexicon)
         self.prompter = NeuroSymbolicPrompter(self.lexicon, english_matcher=self.english_matcher)
         self.llm = InstructLLM()
+        self.llm_status = "idle"
         # LLM candidates are judged by LanguageTool only: the valency check relies on the spaCy parse, which
         # mislabels fronted/passive objects (e.g. 'Dem Studenten wird das Buch gezeigt') as subjects.
         self.case_transformer = CaseTransformerService(
@@ -97,6 +100,19 @@ class AppState:
         self.rewriter = SentenceRewriteService(
             self.llm, fix_checker=self.issues_for_text, quality_checker=self.lt_issues_for_text
         )
+
+    def warmup_llm_async(self) -> None:
+        """Load the instruct LLM in the background so the first Kasus/rewrite request is not a cold start."""
+        self.llm_status = "loading"
+
+        def _run() -> None:
+            try:
+                self.llm._ensure_loaded()
+                self.llm_status = "ready"
+            except Exception as exc:  # surfaced in /api/health instead of silently hanging the menu
+                self.llm_status = f"error: {exc}"
+
+        threading.Thread(target=_run, name="llm-warmup", daemon=True).start()
 
     def lt_issues_for_text(self, text: str) -> list[dict[str, Any]]:
         return list(self.grammar.check(text)["matches"])
@@ -126,6 +142,7 @@ def get_state() -> AppState:
 async def lifespan(_app: FastAPI):
     s = get_state()
     s.english_matcher.warmup_async()
+    s.warmup_llm_async()
     yield
     s.grammar.close()
 
@@ -154,6 +171,9 @@ def health() -> dict[str, Any]:
         "prompt_models": ["qwen2.5-0.5b", "german-bert"],
         "device": s.prompter.qwen_ranker.device,
         "english_index": s.english_matcher.index.status,
+        "cuda_available": torch.cuda.is_available(),
+        "llm_status": s.llm_status,
+        "llm": s.llm.info(),
     }
 
 

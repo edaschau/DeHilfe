@@ -831,8 +831,10 @@ async function openCaseMenu(constituentIndex = null) {
         syntax_engine: syntaxEngineSelect.value,
       }),
     });
-    if (!fastResp.ok) return;
-    const fastData = await fastResp.json();
+    if (!fastResp.ok) {
+      caseBaseInfo.textContent = `Kasus-Analyse fehlgeschlagen (HTTP ${fastResp.status}).`;
+      return;
+    } = await fastResp.json();
     if (!fastData.found) {
       caseBaseInfo.textContent = fastData.message || "No nominal/pronominal constituent found.";
       caseConstituentTabs.innerHTML = "";
@@ -862,8 +864,10 @@ async function openCaseMenu(constituentIndex = null) {
         syntax_engine: syntaxEngineSelect.value,
       }),
     });
-    if (!fullResp.ok || !caseMenuOpen) return;
-    const fullData = await fullResp.json();
+    if (!fullResp.ok || !caseMenuOpen) {
+      markSentenceAdaptationUnavailable(`⚠ Satzumformung fehlgeschlagen (HTTP ${fullResp.status})`);
+      return;
+    } = await fullResp.json();
     if (fullData.found && caseState?.active_constituent_index === activeIdx) {
       caseState = fullData;
       // Patch sentence previews in-place so existing DOM buttons/items are never destroyed mid-click
@@ -880,8 +884,17 @@ async function openCaseMenu(constituentIndex = null) {
       });
     }
   } catch (err) {
-    if (err.name !== "AbortError") console.error(err);
+    if (err.name !== "AbortError") {
+      console.error(err);
+      markSentenceAdaptationUnavailable("⚠ Satzumformung nicht erreichbar");
+    }
   }
+}
+
+function markSentenceAdaptationUnavailable(msg) {
+  caseOptionsList.querySelectorAll(".case-opt-sent.muted").forEach((n) => {
+    n.innerHTML = `↳ <span class="rewrite-warn">${msg} – Enter ersetzt nur den Ausdruck</span>`;
+  });
 }
 
 function sentencePreviewInner(opt, prefixLbl) {

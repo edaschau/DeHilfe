@@ -7,6 +7,7 @@
 ## 1. Platform & Git Automation (`./pull.sh` & `./push.sh`)
 
 - **Target OS**: Ubuntu Linux (`x86_64`, CUDA GPU supported with automatic CPU fallback).
+- **GPU troubleshooting**: A silent CPU fallback makes the Kasus menu/LLM extremely slow with near-zero VRAM. After a kernel update, check `nvidia-smi` and `/api/health` (`cuda_available`, `llm_status`, `llm.device`); if the GPU is missing, install `linux-modules-nvidia-<ver>-open-$(uname -r)` and run `sudo modprobe nvidia`. The live server (~4.8 GB) and `pytest` (own models) cannot share a 6 GB GPU: stop the server before running tests.
 - **Pure Standard Git Only**: All automation uses standard `git`, `git submodule`, and `git lfs` commands directly — **never** `gh` CLI or browser-OAuth MCP wrappers for repository sync.
 - **`./pull.sh` Responsibilities**:
   1. Verifies/installs required Ubuntu system packages declared in [`external/manifest.json`](./external/manifest.json) (e.g., `git-lfs`, `openjdk-21-jre-headless` for local LanguageTool, `python3-venv`).

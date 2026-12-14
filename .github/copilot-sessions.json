@@ -5,9 +5,30 @@
     "tool": "session_store_sql",
     "source": "cloud",
     "description": "True cloud recall keys for VS Code GitHub Copilot. Query sessions, checkpoints, turns, and session_refs in the cloud DuckDB store using repository or sdk_session_id.",
-    "bootstrap_sql": "SELECT id, task_id, branch, summary, created_at, updated_at FROM sessions WHERE repository = 'edaschau/DeHilfe' OR id IN ('71e01912-f7eb-4297-9eea-edbac581061e', '57ec92dc-8c03-4401-bef2-be7643e326c6', 'eca53c51-5e41-45c0-a754-d54e6b7b18bb') ORDER BY updated_at DESC LIMIT 20"
+    "bootstrap_sql": "SELECT id, task_id, branch, summary, created_at, updated_at FROM sessions WHERE repository = 'edaschau/DeHilfe' OR id IN ('57ec92dc-8c03-4401-bef2-be7643e326c6', '71e01912-f7eb-4297-9eea-edbac581061e', 'eca53c51-5e41-45c0-a754-d54e6b7b18bb') ORDER BY updated_at DESC LIMIT 20"
   },
   "sessions": [
+    {
+      "sdk_session_id": "57ec92dc-8c03-4401-bef2-be7643e326c6",
+      "repository": "edaschau/DeHilfe",
+      "recorded_branch": "main",
+      "created_at": "2026-12-10T15:51:43.217Z",
+      "updated_at": "2026-12-14T12:52:26.912Z",
+      "checkpoint_count": 1,
+      "cloud_query_table": "sessions",
+      "client_name": "vscode-agent-host",
+      "git_branch": "main",
+      "ahp_session_uri": "ahp-session:/2931766a-23ef-4913-98e0-e4750bcbd326",
+      "open_link": "agent-host-session://ahp-session/2931766a-23ef-4913-98e0-e4750bcbd326",
+      "linked_commits": [
+        "1236e0564798665299b3237ae49e898e1cf9aaec",
+        "647bc01a464c373f021bfd5a043556d4c81d384a",
+        "34887c12cc4b6e50d58e0aa34ddba0af2e1a38f2",
+        "e1f2048cb2c34cc4de78ca2ef06d79e8a6b1515e",
+        "262ab903131d0fd1a503be70b59e611eaf53b69f"
+      ],
+      "last_head_commit": "262ab903131d0fd1a503be70b59e611eaf53b69f"
+    },
     {
       "sdk_session_id": "71e01912-f7eb-4297-9eea-edbac581061e",
       "repository": "edaschau/DeHilfe",
@@ -21,26 +42,6 @@
         "b79f0d7f38840b4d3a9614115523c12a47bccba3"
       ],
       "last_head_commit": "b79f0d7f38840b4d3a9614115523c12a47bccba3"
-    },
-    {
-      "sdk_session_id": "57ec92dc-8c03-4401-bef2-be7643e326c6",
-      "repository": "edaschau/DeHilfe",
-      "recorded_branch": "main",
-      "created_at": "2026-12-10T15:51:43.217Z",
-      "updated_at": "2026-12-10T20:22:43.476Z",
-      "checkpoint_count": 0,
-      "cloud_query_table": "sessions",
-      "client_name": "vscode-agent-host",
-      "git_branch": "main",
-      "ahp_session_uri": "ahp-session:/2931766a-23ef-4913-98e0-e4750bcbd326",
-      "open_link": "agent-host-session://ahp-session/2931766a-23ef-4913-98e0-e4750bcbd326",
-      "linked_commits": [
-        "1236e0564798665299b3237ae49e898e1cf9aaec",
-        "647bc01a464c373f021bfd5a043556d4c81d384a",
-        "34887c12cc4b6e50d58e0aa34ddba0af2e1a38f2",
-        "e1f2048cb2c34cc4de78ca2ef06d79e8a6b1515e"
-      ],
-      "last_head_commit": "e1f2048cb2c34cc4de78ca2ef06d79e8a6b1515e"
     },
     {
       "sdk_session_id": "eca53c51-5e41-45c0-a754-d54e6b7b18bb",
