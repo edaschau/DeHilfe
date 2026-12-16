@@ -30,7 +30,7 @@
 8. **LanguageTool corrections in the dropdown**: click a highlighted problem and its corrections appear first in the suggestion dropdown.
 
 **Rewrite/case LLM, speed & VRAM**: sentence rewrites and case adaptation run on a local instruct LLM, fastest backend first:
-1. **Ollama / llama.cpp** (default): `qwen3:4b-instruct-2507-q4_K_M` (Apache-2.0, ~2.5 GB VRAM). `./pull.sh` downloads a private Ollama binary into `.cache/ollama/` (no root needed) and the model; DeHilfe starts its own server on port 11435 with 6 parallel slots. Use your own server via `DEHILFE_OLLAMA_URL`.
+1. **Ollama / llama.cpp** (default): `qwen3:4b-instruct-2507-q4_K_M` (Apache-2.0, ~2.5 GB VRAM). `./pull.sh` downloads a private Ollama binary into `.cache/ollama/` (no root needed) and the model; DeHilfe starts its own server on port 11435 with 6 parallel slots. The server runs in the app's terminal process group, so it stops with the terminal (Ctrl+C, closing the window); a server left behind by a killed app is replaced on the next start, and the app stops the server it started on exit. Several DeHilfe processes share one server. Use your own server via `DEHILFE_OLLAMA_URL`.
 2. **Hugging Face transformers** fallback: `Qwen/Qwen3-4B-Instruct-2507` 4-bit NF4 via bitsandbytes (~3 GB), or `Qwen/Qwen2.5-1.5B-Instruct` without CUDA. Force a backend with `DEHILFE_LLM_BACKEND=ollama|transformers`.
 LanguageTool and parser results are cached, and LanguageTool, the parser, LLM generation and the LLM judge run concurrently.
 

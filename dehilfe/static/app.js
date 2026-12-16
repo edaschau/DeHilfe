@@ -834,7 +834,8 @@ async function openCaseMenu(constituentIndex = null) {
     if (!fastResp.ok) {
       caseBaseInfo.textContent = `Kasus-Analyse fehlgeschlagen (HTTP ${fastResp.status}).`;
       return;
-    } = await fastResp.json();
+    }
+    const fastData = await fastResp.json();
     if (!fastData.found) {
       caseBaseInfo.textContent = fastData.message || "No nominal/pronominal constituent found.";
       caseConstituentTabs.innerHTML = "";
@@ -864,10 +865,12 @@ async function openCaseMenu(constituentIndex = null) {
         syntax_engine: syntaxEngineSelect.value,
       }),
     });
-    if (!fullResp.ok || !caseMenuOpen) {
+    if (!caseMenuOpen) return;
+    if (!fullResp.ok) {
       markSentenceAdaptationUnavailable(`⚠ Satzumformung fehlgeschlagen (HTTP ${fullResp.status})`);
       return;
-    } = await fullResp.json();
+    }
+    const fullData = await fullResp.json();
     if (fullData.found && caseState?.active_constituent_index === activeIdx) {
       caseState = fullData;
       // Patch sentence previews in-place so existing DOM buttons/items are never destroyed mid-click

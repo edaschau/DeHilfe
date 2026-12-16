@@ -14,6 +14,7 @@ import atexit
 import json
 import math
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -45,6 +46,83 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _owner_file(port: int) -> Path:
+    """Records which DeHilfe process started the private server on `port`."""
+    return OLLAMA_DIR / f"owner-{port}.json"
+
+
+def _port_process_pids(port: int) -> list[int]:
+    """Server and runner processes of DeHilfe's private Ollama, identified by executable and OLLAMA_HOST port."""
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return []
+    marker = f"OLLAMA_HOST=127.0.0.1:{port}".encode()
+    pids: list[int] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            exe = os.readlink(entry / "exe")
+            environ = (entry / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if exe.startswith(f"{OLLAMA_DIR}{os.sep}") and marker in environ:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _terminate_port_processes(port: int, grace_s: float = 5.0) -> None:
+    pids = _port_process_pids(port)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline and any(_pid_alive(pid) for pid in pids):
+        time.sleep(0.2)
+    for pid in pids:
+        if _pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def _owner_alive(port: int) -> bool:
+    """True if the server on `port` is owned by this process or by a DeHilfe process that is still running."""
+    try:
+        owner_pid = int(json.loads(_owner_file(port).read_text(encoding="utf-8"))["owner_pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return owner_pid == os.getpid() or _pid_alive(owner_pid)
+
+
+def _write_owner(port: int, server_pid: int) -> None:
+    _owner_file(port).write_text(
+        json.dumps({"server_pid": server_pid, "owner_pid": os.getpid()}), encoding="utf-8"
+    )
+
+
+def _clear_owner(port: int) -> None:
+    try:
+        if json.loads(_owner_file(port).read_text(encoding="utf-8")).get("owner_pid") == os.getpid():
+            _owner_file(port).unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 class OllamaServer:
     """Finds or spawns the Ollama server and makes sure the model is present."""
 
@@ -74,9 +152,13 @@ class OllamaServer:
 
     def ensure_running(self) -> bool:
         with self._lock:
+            if self.external:
+                return self.is_up()
             if self.is_up():
-                return True
-            if self.external or not OLLAMA_BIN.is_file():
+                if _owner_alive(self.port):
+                    return True  # shared with this or another running DeHilfe process
+                _terminate_port_processes(self.port)  # orphan left by a DeHilfe process that was killed
+            if not OLLAMA_BIN.is_file():
                 return False
             OLLAMA_MODELS_DIR.mkdir(parents=True, exist_ok=True)
             env = {
@@ -91,25 +173,30 @@ class OllamaServer:
                 "OLLAMA_NOPRUNE": "1",
             }
             log = open(OLLAMA_DIR / "server.log", "ab")  # noqa: SIM115 - kept open for the server's lifetime
+            # Same process group as the app (no new session): the server also stops when the terminal closes.
             self._proc = subprocess.Popen(
-                [str(OLLAMA_BIN), "serve"], env=env, stdout=log, stderr=log, start_new_session=True
+                [str(OLLAMA_BIN), "serve"], env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log
             )
+            _write_owner(self.port, self._proc.pid)
             atexit.register(self.stop)
             for _ in range(60):
                 if self.is_up():
                     return True
                 if self._proc.poll() is not None:
+                    _clear_owner(self.port)
                     return False
                 time.sleep(0.5)
-            return False
+            return False  # still starting: keep ownership, stop() cleans it up at exit
 
     def stop(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+            _clear_owner(self.port)
 
     def pull(self, name: str) -> None:
         req = urllib.request.Request(

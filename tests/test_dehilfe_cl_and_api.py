@@ -416,6 +416,13 @@ def test_english_lookup_handles_typos_phrases_and_embeddings() -> None:
     assert any(x["lemma"].lower() == "haus" for x in body["suggestions"]), body["suggestions"]
 
 
+def test_static_assets_are_revalidated_on_every_load() -> None:
+    for path in ("/", "/static/app.js", "/static/styles.css"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        assert r.headers["cache-control"] == "no-cache", path
+
+
 def test_web_ui_served() -> None:
     r = client.get("/")
     assert r.status_code == 200
