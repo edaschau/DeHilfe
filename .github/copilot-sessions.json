@@ -40,9 +40,10 @@
       "git_branch": "main",
       "linked_commits": [
         "b79f0d7f38840b4d3a9614115523c12a47bccba3",
-        "99d440fdbedf54b57378ea4f92be115955dde28c"
+        "99d440fdbedf54b57378ea4f92be115955dde28c",
+        "b8150f16dce8c3be6ee94c529c36894d780084a5"
       ],
-      "last_head_commit": "99d440fdbedf54b57378ea4f92be115955dde28c"
+      "last_head_commit": "b8150f16dce8c3be6ee94c529c36894d780084a5"
     },
     {
       "sdk_session_id": "eca53c51-5e41-45c0-a754-d54e6b7b18bb",
@@ -55,9 +56,10 @@
       "git_branch": "main",
       "linked_commits": [
         "b79f0d7f38840b4d3a9614115523c12a47bccba3",
-        "99d440fdbedf54b57378ea4f92be115955dde28c"
+        "99d440fdbedf54b57378ea4f92be115955dde28c",
+        "b8150f16dce8c3be6ee94c529c36894d780084a5"
       ],
-      "last_head_commit": "99d440fdbedf54b57378ea4f92be115955dde28c"
+      "last_head_commit": "b8150f16dce8c3be6ee94c529c36894d780084a5"
     }
   ]
 }
